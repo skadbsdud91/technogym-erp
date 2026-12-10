@@ -19,7 +19,8 @@ TX_TYPES = ["입고", "출고", "기초재고", "실사조정"]
 
 PART_COLS = [
     "part_code",
-    "part_name",
+    "part_name_ko",
+    "part_name_en",
     "model_name",
     "location",
     "zone",
@@ -97,7 +98,8 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS parts (
                 part_code TEXT PRIMARY KEY,
-                part_name TEXT NOT NULL,
+                part_name_ko TEXT DEFAULT '',
+                part_name_en TEXT DEFAULT '',
                 model_name TEXT DEFAULT '',
                 location TEXT DEFAULT '',
                 zone TEXT DEFAULT '',
@@ -129,6 +131,12 @@ def init_db() -> None:
         existing_cols = {
             row["name"] for row in conn.execute("PRAGMA table_info(parts)").fetchall()
         }
+        if "part_name_ko" not in existing_cols:
+            conn.execute("ALTER TABLE parts ADD COLUMN part_name_ko TEXT DEFAULT ''")
+            if "part_name" in existing_cols:
+                conn.execute("UPDATE parts SET part_name_ko = COALESCE(part_name, '')")
+        if "part_name_en" not in existing_cols:
+            conn.execute("ALTER TABLE parts ADD COLUMN part_name_en TEXT DEFAULT ''")
         if "location" not in existing_cols:
             conn.execute("ALTER TABLE parts ADD COLUMN location TEXT DEFAULT ''")
         if "zone" not in existing_cols:
@@ -146,7 +154,8 @@ def fetch_parts() -> pd.DataFrame:
                 df[col] = ""
         df = df[PART_COLS].copy()
         df["part_code"] = df["part_code"].astype(str).str.strip()
-        df["part_name"] = df["part_name"].astype(str).str.strip()
+        df["part_name_ko"] = df["part_name_ko"].astype(str).str.strip()
+        df["part_name_en"] = df["part_name_en"].astype(str).str.strip()
         df["model_name"] = df["model_name"].astype(str)
         df["location"] = df["location"].astype(str)
         df["zone"] = df["zone"].astype(str)
@@ -159,7 +168,7 @@ def fetch_parts() -> pd.DataFrame:
     with get_conn() as conn:
         return pd.read_sql_query(
             """
-            SELECT part_code, part_name, model_name, location, zone, unit, unit_price, safety_stock, note, created_at
+            SELECT part_code, part_name_ko, part_name_en, model_name, location, zone, unit, unit_price, safety_stock, note, created_at
             FROM parts
             ORDER BY part_code ASC
             """,
@@ -169,7 +178,8 @@ def fetch_parts() -> pd.DataFrame:
 
 def upsert_part(
     part_code: str,
-    part_name: str,
+    part_name_ko: str,
+    part_name_en: str,
     model_name: str,
     location: str,
     zone: str,
@@ -184,7 +194,8 @@ def upsert_part(
             "upsert_part",
             {
                 "part_code": code,
-                "part_name": part_name.strip(),
+                "part_name_ko": part_name_ko.strip(),
+                "part_name_en": part_name_en.strip(),
                 "model_name": model_name.strip(),
                 "location": location.strip(),
                 "zone": zone.strip(),
@@ -201,10 +212,11 @@ def upsert_part(
     with get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO parts (part_code, part_name, model_name, location, zone, unit, unit_price, safety_stock, note)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO parts (part_code, part_name_ko, part_name_en, model_name, location, zone, unit, unit_price, safety_stock, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(part_code) DO UPDATE SET
-                part_name = excluded.part_name,
+                part_name_ko = excluded.part_name_ko,
+                part_name_en = excluded.part_name_en,
                 model_name = excluded.model_name,
                 location = excluded.location,
                 zone = excluded.zone,
@@ -215,7 +227,8 @@ def upsert_part(
             """,
             (
                 code,
-                part_name.strip(),
+                part_name_ko.strip(),
+                part_name_en.strip(),
                 model_name.strip(),
                 location.strip(),
                 zone.strip(),
@@ -296,7 +309,18 @@ def fetch_transactions(
         records = _fetch_remote_all().get("transactions", [])
         if not records:
             return pd.DataFrame(
-                columns=["id", "tx_date", "tx_type", "part_code", "part_name", "qty", "worker", "memo", "created_at"]
+                columns=[
+                    "id",
+                    "tx_date",
+                    "tx_type",
+                    "part_code",
+                    "part_name_ko",
+                    "part_name_en",
+                    "qty",
+                    "worker",
+                    "memo",
+                    "created_at",
+                ]
             )
         tx_df = pd.DataFrame(records)
         for col in TX_COLS:
@@ -311,16 +335,34 @@ def fetch_transactions(
         tx_df["memo"] = tx_df["memo"].astype(str)
 
         parts_df = fetch_parts()
-        p_map = parts_df[["part_code", "part_name"]] if not parts_df.empty else pd.DataFrame(columns=["part_code", "part_name"])
+        p_map = (
+            parts_df[["part_code", "part_name_ko", "part_name_en"]]
+            if not parts_df.empty
+            else pd.DataFrame(columns=["part_code", "part_name_ko", "part_name_en"])
+        )
         merged = tx_df.merge(p_map, on="part_code", how="left")
-        merged["part_name"] = merged["part_name"].fillna("")
+        merged["part_name_ko"] = merged["part_name_ko"].fillna("")
+        merged["part_name_en"] = merged["part_name_en"].fillna("")
         if year_month:
             start_date, end_date = month_bounds(year_month)
             merged = merged[(merged["tx_date"] >= start_date) & (merged["tx_date"] <= end_date)]
         if part_code:
             merged = merged[merged["part_code"] == part_code]
         merged = merged.sort_values(["tx_date", "id"], ascending=[False, False]).reset_index(drop=True)
-        return merged[["id", "tx_date", "tx_type", "part_code", "part_name", "qty", "worker", "memo", "created_at"]]
+        return merged[
+            [
+                "id",
+                "tx_date",
+                "tx_type",
+                "part_code",
+                "part_name_ko",
+                "part_name_en",
+                "qty",
+                "worker",
+                "memo",
+                "created_at",
+            ]
+        ]
 
     query = """
         SELECT
@@ -328,7 +370,8 @@ def fetch_transactions(
             t.tx_date,
             t.tx_type,
             t.part_code,
-            p.part_name,
+            p.part_name_ko,
+            p.part_name_en,
             t.qty,
             t.worker,
             t.memo,
@@ -364,7 +407,8 @@ def get_monthly_ledger(year_month: str) -> pd.DataFrame:
         return pd.DataFrame(
             columns=[
                 "부품코드",
-                "부품명",
+                "품목명(한글)",
+                "품목명(영문)",
                 "적용모델",
                 "위치",
                 "구역",
@@ -412,7 +456,8 @@ def get_monthly_ledger(year_month: str) -> pd.DataFrame:
         rows.append(
             {
                 "부품코드": code,
-                "부품명": p["part_name"],
+                "품목명(한글)": p["part_name_ko"],
+                "품목명(영문)": p["part_name_en"],
                 "적용모델": p["model_name"],
                 "위치": p["location"],
                 "구역": p["zone"],
@@ -519,7 +564,7 @@ def export_monthly_excel(
         ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 5, 11), 32)
 
     ws_tx = wb.create_sheet("당월_입출고내역")
-    tx_headers = ["ID", "일자", "구분", "부품코드", "부품명", "수량", "담당자", "비고", "등록시각"]
+    tx_headers = ["ID", "일자", "구분", "부품코드", "품목명(한글)", "품목명(영문)", "수량", "담당자", "비고", "등록시각"]
     for c_idx, h in enumerate(tx_headers, start=1):
         cell = ws_tx.cell(row=1, column=c_idx, value=h)
         cell.fill = header_fill
@@ -533,7 +578,8 @@ def export_monthly_excel(
                 row["tx_date"],
                 row["tx_type"],
                 row["part_code"],
-                row["part_name"],
+                row["part_name_ko"],
+                row["part_name_en"],
                 row["qty"],
                 row["worker"],
                 row["memo"],
@@ -541,15 +587,15 @@ def export_monthly_excel(
             ]
             for c_idx, v in enumerate(vals, start=1):
                 c = ws_tx.cell(row=r_idx, column=c_idx, value=v)
-                if c_idx == 6:
+                if c_idx == 7:
                     c.number_format = "#,##0"
                     c.alignment = Alignment(horizontal="right")
 
     for c_idx, _ in enumerate(tx_headers, start=1):
-        ws_tx.column_dimensions[get_column_letter(c_idx)].width = 16 if c_idx != 5 else 26
+        ws_tx.column_dimensions[get_column_letter(c_idx)].width = 24 if c_idx in {5, 6} else 15
 
     ws_parts = wb.create_sheet("부품_마스터")
-    part_headers = ["부품코드", "부품명", "적용모델", "위치", "구역", "단위", "단가", "안전재고", "비고"]
+    part_headers = ["부품코드", "품목명(한글)", "품목명(영문)", "적용모델", "위치", "구역", "단위", "단가", "안전재고", "비고"]
     for c_idx, h in enumerate(part_headers, start=1):
         cell = ws_parts.cell(row=1, column=c_idx, value=h)
         cell.fill = header_fill
@@ -560,7 +606,8 @@ def export_monthly_excel(
         for r_idx, (_, row) in enumerate(df_parts.iterrows(), start=2):
             vals = [
                 row["part_code"],
-                row["part_name"],
+                row["part_name_ko"],
+                row["part_name_en"],
                 row["model_name"],
                 row["location"],
                 row["zone"],
@@ -571,12 +618,12 @@ def export_monthly_excel(
             ]
             for c_idx, v in enumerate(vals, start=1):
                 c = ws_parts.cell(row=r_idx, column=c_idx, value=v)
-                if c_idx in {7, 8}:
+                if c_idx in {8, 9}:
                     c.number_format = "#,##0"
                     c.alignment = Alignment(horizontal="right")
 
     for c_idx in range(1, len(part_headers) + 1):
-        ws_parts.column_dimensions[get_column_letter(c_idx)].width = 18
+        ws_parts.column_dimensions[get_column_letter(c_idx)].width = 20
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -588,10 +635,22 @@ def create_part_template_excel() -> bytes:
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "부품등록_양식"
-    headers = ["부품코드", "부품명", "적용모델", "위치", "구역", "단위", "단가", "안전재고", "기초재고", "비고"]
+    headers = [
+        "부품코드",
+        "품목명(한글)",
+        "품목명(영문)",
+        "적용모델",
+        "위치",
+        "구역",
+        "단위",
+        "단가",
+        "안전재고",
+        "기초재고",
+        "비고",
+    ]
     ws.append(headers)
-    ws.append(["TG-BELT-001", "러닝벨트", "Run Artis", "본사창고", "A-01", "EA", 350000, 3, 5, "예시 데이터(삭제 후 사용)"])
-    ws.append(["TG-MOT-002", "구동모터", "Excite Run 1000", "본사창고", "B-03", "EA", 820000, 2, 2, "예시 데이터(삭제 후 사용)"])
+    ws.append(["TG-BELT-001", "러닝벨트", "Running Belt", "Run Artis", "본사창고", "A-01", "EA", 350000, 3, 5, "예시 데이터(삭제 후 사용)"])
+    ws.append(["TG-MOT-002", "구동모터", "Drive Motor", "Excite Run 1000", "본사창고", "B-03", "EA", 820000, 2, 2, "예시 데이터(삭제 후 사용)"])
     for c_idx in range(1, len(headers) + 1):
         ws.cell(row=1, column=c_idx).font = Font(bold=True)
         ws.column_dimensions[get_column_letter(c_idx)].width = 18
@@ -651,7 +710,7 @@ def render_app() -> None:
             )
             year_month = selected_date.strftime("%Y-%m")
         with col_s:
-            keyword = st.text_input("부품 검색 (코드/품명/모델/위치/구역)", placeholder="예: BELT 또는 A-01")
+            keyword = st.text_input("부품 검색 (코드/한글명/영문명/모델/위치/구역)", placeholder="예: 벨트, Belt, A-01")
         with col_v:
             view_mode = st.radio(
                 "화면 보기",
@@ -669,7 +728,8 @@ def render_app() -> None:
             kw = keyword.strip().lower()
             mask = (
                 view_df["부품코드"].str.lower().str.contains(kw, na=False)
-                | view_df["부품명"].str.lower().str.contains(kw, na=False)
+                | view_df["품목명(한글)"].str.lower().str.contains(kw, na=False)
+                | view_df["품목명(영문)"].str.lower().str.contains(kw, na=False)
                 | view_df["적용모델"].str.lower().str.contains(kw, na=False)
                 | view_df["위치"].str.lower().str.contains(kw, na=False)
                 | view_df["구역"].str.lower().str.contains(kw, na=False)
@@ -694,9 +754,11 @@ def render_app() -> None:
             if view_mode == "📱 모바일 간편 보기":
                 for _, r in view_df.iterrows():
                     status_icon = "🔴 부족" if r["재고상태"] == "부족" else "🟢 정상"
+                    title_ko = r["품목명(한글)"] or r["품목명(영문)"]
+                    title_en = f" · {r['품목명(영문)']}" if r["품목명(한글)"] and r["품목명(영문)"] else ""
                     with st.container(border=True):
                         c_top1, c_top2 = st.columns([3, 1.2])
-                        c_top1.markdown(f"**{r['부품명']}** (`{r['부품코드']}`)")
+                        c_top1.markdown(f"**{title_ko}**{title_en} (`{r['부품코드']}`)")
                         c_top2.markdown(f"**현재고: {int(r['기말재고']):,} {r['단위']}** · {status_icon}")
                         st.caption(
                             f"📍 {r['위치'] or '-'} / {r['구역'] or '-'}  |  모델: {r['적용모델'] or '-'}  |  안전재고: {int(r['안전재고']):,}  |  입고 +{int(r['입고']):,} / 출고 -{int(r['출고']):,}"
@@ -737,7 +799,7 @@ def render_app() -> None:
             st.warning("먼저 [부품 리스트 관리] 탭에서 부품을 등록해 주세요.")
         else:
             part_options = {
-                f"{r['part_code']} | {r['part_name']} ({r['location'] or '-'} / {r['zone'] or '-'})": r["part_code"]
+                f"{r['part_code']} | {r['part_name_ko'] or '-'} / {r['part_name_en'] or '-'} ({r['location'] or '-'} / {r['zone'] or '-'})": r["part_code"]
                 for _, r in df_parts.iterrows()
             }
             with st.form("tx_form", clear_on_submit=True):
@@ -774,7 +836,24 @@ def render_app() -> None:
             if df_all_tx.empty:
                 st.info("등록된 입출고 내역이 없습니다.")
             else:
-                st.dataframe(df_all_tx, use_container_width=True, hide_index=True)
+                st.dataframe(
+                    df_all_tx.rename(
+                        columns={
+                            "id": "ID",
+                            "tx_date": "일자",
+                            "tx_type": "구분",
+                            "part_code": "부품코드",
+                            "part_name_ko": "품목명(한글)",
+                            "part_name_en": "품목명(영문)",
+                            "qty": "수량",
+                            "worker": "담당자",
+                            "memo": "비고",
+                            "created_at": "등록시각",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
                 with st.expander("오입력 내역 삭제"):
                     del_id = st.number_input("삭제할 내역 ID", min_value=1, step=1)
                     if st.button("선택한 ID 삭제"):
@@ -789,7 +868,9 @@ def render_app() -> None:
             st.subheader("부품 신규 등록 / 정보 수정")
             with st.form("part_form", clear_on_submit=False):
                 p_code = st.text_input("부품코드 *", placeholder="예: TG-BELT-001")
-                p_name = st.text_input("부품명 *", placeholder="예: 러닝벨트")
+                c_name1, c_name2 = st.columns(2)
+                p_name_ko = c_name1.text_input("품목명(한글) *", placeholder="예: 러닝벨트")
+                p_name_en = c_name2.text_input("품목명(영문)", placeholder="예: Running Belt")
                 c_a, c_b = st.columns(2)
                 p_model = c_a.text_input("적용 장비/모델", placeholder="예: Run Artis")
                 p_unit = c_b.text_input("단위", value="EA")
@@ -809,13 +890,14 @@ def render_app() -> None:
                 p_note = st.text_input("비고", placeholder="메모")
 
                 if st.form_submit_button("💾 부품 저장", type="primary"):
-                    if not p_code.strip() or not p_name.strip():
-                        st.error("부품코드와 부품명은 필수입니다.")
+                    if not p_code.strip() or (not p_name_ko.strip() and not p_name_en.strip()):
+                        st.error("부품코드와 품목명(한글 또는 영문)은 필수입니다.")
                     else:
                         is_new = p_code.strip() not in set(df_parts["part_code"].tolist())
                         upsert_part(
                             p_code,
-                            p_name,
+                            p_name_ko,
+                            p_name_en,
                             p_model,
                             p_location,
                             p_zone,
@@ -848,9 +930,11 @@ def render_app() -> None:
             if uploaded is not None:
                 try:
                     up_df = pd.read_excel(uploaded).fillna("")
-                    required_cols = {"부품코드", "부품명"}
-                    if not required_cols.issubset(set(up_df.columns)):
-                        st.error("엑셀에 '부품코드', '부품명' 열이 반드시 포함되어야 합니다.")
+                    cols_set = set(up_df.columns)
+                    if "부품코드" not in cols_set or not (
+                        "품목명(한글)" in cols_set or "품목명(영문)" in cols_set or "부품명" in cols_set
+                    ):
+                        st.error("엑셀에 '부품코드'와 '품목명(한글)' 또는 '품목명(영문)' 열이 포함되어야 합니다.")
                     else:
                         if st.button("업로드 데이터 일괄 반영"):
                             existing_codes = set(df_parts["part_code"].tolist())
@@ -858,13 +942,15 @@ def render_app() -> None:
                             today_first = date.today().replace(day=1).strftime("%Y-%m-%d")
                             for _, r in up_df.iterrows():
                                 code = str(r["부품코드"]).strip()
-                                name = str(r["부품명"]).strip()
-                                if not code or not name:
+                                name_ko = str(r.get("품목명(한글)", r.get("부품명", ""))).strip()
+                                name_en = str(r.get("품목명(영문)", "")).strip()
+                                if not code or (not name_ko and not name_en):
                                     continue
                                 is_new = code not in existing_codes
                                 upsert_part(
                                     part_code=code,
-                                    part_name=name,
+                                    part_name_ko=name_ko,
+                                    part_name_en=name_en,
                                     model_name=str(r.get("적용모델", "")),
                                     location=str(r.get("위치", "")),
                                     zone=str(r.get("구역", "")),
@@ -898,7 +984,8 @@ def render_app() -> None:
             display_parts = df_parts.rename(
                 columns={
                     "part_code": "부품코드",
-                    "part_name": "부품명",
+                    "part_name_ko": "품목명(한글)",
+                    "part_name_en": "품목명(영문)",
                     "model_name": "적용모델",
                     "location": "위치",
                     "zone": "구역",
