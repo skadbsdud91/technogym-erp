@@ -4,7 +4,7 @@ import calendar
 import io
 import json
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +18,7 @@ import streamlit.components.v1 as components
 
 DB_PATH = Path(__file__).parent / "technogym_parts.db"
 TX_TYPES = ["입고", "출고", "기초재고", "실사조정"]
+MAX_RESERVE_DAYS = 7
 
 PART_COLS = [
     "item_key",
@@ -44,6 +45,20 @@ TX_COLS = [
     "memo",
     "created_at",
 ]
+RES_COLS = [
+    "id",
+    "res_date",
+    "due_date",
+    "item_key",
+    "part_code",
+    "qty",
+    "worker",
+    "customer",
+    "memo",
+    "status",
+    "created_at",
+    "updated_at",
+]
 
 
 def make_item_key(part_code: str, location: str, zone: str) -> str:
@@ -64,7 +79,7 @@ def use_gsheet_api() -> bool:
     return bool(url)
 
 
-@st.cache_data(ttl=15, show_spinner=False)
+@st.cache_data(ttl=180, show_spinner=False)
 def _fetch_remote_all() -> dict:
     url, token = get_api_config()
     params = {"token": token} if token else {}
@@ -134,8 +149,28 @@ def init_db() -> None:
                     ON DELETE RESTRICT
             );
 
+            CREATE TABLE IF NOT EXISTS reservations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                res_date TEXT NOT NULL,
+                due_date TEXT NOT NULL,
+                item_key TEXT NOT NULL,
+                part_code TEXT NOT NULL,
+                qty INTEGER NOT NULL,
+                worker TEXT NOT NULL,
+                customer TEXT DEFAULT '',
+                memo TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT '예약중',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (item_key) REFERENCES parts(item_key)
+                    ON UPDATE CASCADE
+                    ON DELETE RESTRICT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(tx_date);
             CREATE INDEX IF NOT EXISTS idx_tx_item ON transactions(item_key);
+            CREATE INDEX IF NOT EXISTS idx_res_status ON reservations(status);
+            CREATE INDEX IF NOT EXISTS idx_res_item ON reservations(item_key);
             """
         )
 
@@ -311,6 +346,7 @@ def fetch_transactions(
     year_month: Optional[str] = None,
     item_key: Optional[str] = None,
     tx_type: Optional[str] = None,
+    parts_df: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     if use_gsheet_api():
         records = _fetch_remote_all().get("transactions", [])
@@ -345,7 +381,8 @@ def fetch_transactions(
         tx_df["worker"] = tx_df["worker"].astype(str)
         tx_df["memo"] = tx_df["memo"].astype(str)
 
-        parts_df = fetch_parts()
+        if parts_df is None:
+            parts_df = fetch_parts()
         p_map = (
             parts_df[["item_key", "part_name_ko", "part_name_en", "location", "zone"]]
             if not parts_df.empty
@@ -416,15 +453,179 @@ def fetch_transactions(
         return pd.read_sql_query(query, conn, params=params)
 
 
+def fetch_reservations(parts_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    empty_cols = [
+        "id",
+        "res_date",
+        "due_date",
+        "item_key",
+        "part_code",
+        "part_name_ko",
+        "part_name_en",
+        "location",
+        "zone",
+        "unit",
+        "qty",
+        "worker",
+        "customer",
+        "memo",
+        "status",
+        "created_at",
+        "updated_at",
+    ]
+    if use_gsheet_api():
+        records = _fetch_remote_all().get("reservations", [])
+        if not records:
+            return pd.DataFrame(columns=empty_cols)
+        res_df = pd.DataFrame(records)
+        for col in RES_COLS:
+            if col not in res_df.columns:
+                res_df[col] = ""
+        res_df["id"] = pd.to_numeric(res_df["id"], errors="coerce").fillna(0).astype(int)
+        res_df["qty"] = pd.to_numeric(res_df["qty"], errors="coerce").fillna(0).astype(int)
+        for c in ["res_date", "due_date", "item_key", "part_code", "worker", "customer", "memo", "status", "created_at", "updated_at"]:
+            res_df[c] = res_df[c].astype(str).str.strip()
+        res_df["res_date"] = res_df["res_date"].str.slice(0, 10)
+        res_df["due_date"] = res_df["due_date"].str.slice(0, 10)
+    else:
+        with get_conn() as conn:
+            res_df = pd.read_sql_query(
+                """
+                SELECT id, res_date, due_date, item_key, part_code, qty, worker, customer, memo, status, created_at, updated_at
+                FROM reservations
+                ORDER BY id DESC
+                """,
+                conn,
+            )
+        if res_df.empty:
+            return pd.DataFrame(columns=empty_cols)
+
+    if parts_df is None:
+        parts_df = fetch_parts()
+    p_map = (
+        parts_df[["item_key", "part_name_ko", "part_name_en", "location", "zone", "unit"]]
+        if not parts_df.empty
+        else pd.DataFrame(columns=["item_key", "part_name_ko", "part_name_en", "location", "zone", "unit"])
+    )
+    merged = res_df.merge(p_map, on="item_key", how="left")
+    for c in ["part_name_ko", "part_name_en", "location", "zone"]:
+        merged[c] = merged[c].fillna("")
+    merged["unit"] = merged["unit"].fillna("EA")
+    merged = merged.sort_values(["due_date", "id"], ascending=[True, False]).reset_index(drop=True)
+    return merged[empty_cols]
+
+
+def add_reservation(
+    res_date: str,
+    due_date: str,
+    item_key: str,
+    part_code: str,
+    qty: int,
+    worker: str,
+    customer: str,
+    memo: str,
+) -> None:
+    if use_gsheet_api():
+        res = _post_remote(
+            "add_reservation",
+            {
+                "res_date": res_date,
+                "due_date": due_date,
+                "item_key": item_key,
+                "part_code": part_code.strip(),
+                "qty": int(qty),
+                "worker": worker.strip(),
+                "customer": customer.strip(),
+                "memo": memo.strip(),
+            },
+        )
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error", "찜(예약) 저장 실패"))
+        return
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO reservations (res_date, due_date, item_key, part_code, qty, worker, customer, memo, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '예약중')
+            """,
+            (res_date, due_date, item_key, part_code.strip(), int(qty), worker.strip(), customer.strip(), memo.strip()),
+        )
+
+
+def update_reservation_status(res_id: int, status: str) -> None:
+    if use_gsheet_api():
+        res = _post_remote("update_reservation_status", {"id": int(res_id), "status": status})
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error", "예약 상태 변경 실패"))
+        return
+
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE reservations SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (status, int(res_id)),
+        )
+
+
+def fulfill_reservation(res_id: int, tx_date: str) -> None:
+    if use_gsheet_api():
+        res = _post_remote("fulfill_reservation", {"id": int(res_id), "tx_date": tx_date})
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error", "출고 확정 처리 실패"))
+        return
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM reservations WHERE id = ?", (int(res_id),)).fetchone()
+        if not row or row["status"] != "예약중":
+            raise RuntimeError("이미 처리되었거나 존재하지 않는 예약입니다.")
+        full_memo = format_tx_memo(row["customer"] or "", "", f"{row['memo'] or ''} (찜 출고확정)".strip())
+        conn.execute(
+            """
+            INSERT INTO transactions (tx_date, tx_type, item_key, part_code, qty, worker, memo)
+            VALUES (?, '출고', ?, ?, ?, ?, ?)
+            """,
+            (tx_date, row["item_key"], row["part_code"], int(row["qty"]), row["worker"], full_memo),
+        )
+        conn.execute(
+            "UPDATE reservations SET status = '출고완료', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (int(res_id),),
+        )
+
+
+def expire_overdue_reservations(today_str: str) -> int:
+    if use_gsheet_api():
+        res = _post_remote("expire_overdue_reservations", {"today": today_str})
+        if not res.get("ok"):
+            return 0
+        return int(res.get("expired_count", 0))
+
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE reservations
+            SET status = '만료자동해제', updated_at = CURRENT_TIMESTAMP
+            WHERE status = '예약중' AND due_date < ?
+            """,
+            (today_str,),
+        )
+        return cur.rowcount
+
+
 def month_bounds(year_month: str) -> tuple[str, str]:
     year, month = map(int, year_month.split("-"))
     last_day = calendar.monthrange(year, month)[1]
     return f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last_day:02d}"
 
 
-def get_monthly_ledger(year_month: str) -> pd.DataFrame:
+def get_monthly_ledger(
+    year_month: str,
+    parts_df: Optional[pd.DataFrame] = None,
+    tx_df: Optional[pd.DataFrame] = None,
+    res_df: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
     start_date, end_date = month_bounds(year_month)
-    parts_df = fetch_parts()
+    if parts_df is None:
+        parts_df = fetch_parts()
     if parts_df.empty:
         return pd.DataFrame(
             columns=[
@@ -443,62 +644,88 @@ def get_monthly_ledger(year_month: str) -> pd.DataFrame:
                 "출고",
                 "실사조정",
                 "기말재고",
+                "찜수량",
+                "가용재고",
                 "재고금액",
                 "재고상태",
             ]
         )
 
-    tx_df = fetch_transactions()
-    rows = []
-    for _, p in parts_df.iterrows():
-        ikey = p["item_key"]
-        code = p["part_code"]
-        ptx = tx_df[tx_df["item_key"] == ikey] if not tx_df.empty else pd.DataFrame()
-        if ptx.empty:
-            begin_q = in_q = out_q = adj_q = 0
+    if tx_df is None:
+        tx_df = fetch_transactions(parts_df=parts_df)
+
+    base = pd.DataFrame(
+        {
+            "item_key": parts_df["item_key"],
+            "부품코드": parts_df["part_code"],
+            "품목명(한글)": parts_df["part_name_ko"],
+            "품목명(영문)": parts_df["part_name_en"],
+            "적용모델": parts_df["model_name"],
+            "위치": parts_df["location"],
+            "구역": parts_df["zone"],
+            "단위": parts_df["unit"],
+            "단가": parts_df["unit_price"].astype(int),
+            "안전재고": parts_df["safety_stock"].astype(int),
+        }
+    )
+
+    if tx_df.empty:
+        base["기초재고"] = 0
+        base["입고"] = 0
+        base["출고"] = 0
+        base["실사조정"] = 0
+    else:
+        t = tx_df[["item_key", "tx_date", "tx_type", "qty"]].copy()
+        t["qty"] = t["qty"].astype(int)
+
+        prior = t[t["tx_date"] < start_date].copy()
+        if prior.empty:
+            prior_map: dict[str, int] = {}
         else:
-            prior = ptx[ptx["tx_date"] < start_date]
-            prior_delta = 0
-            if not prior.empty:
-                for _, t in prior.iterrows():
-                    q = int(t["qty"])
-                    if t["tx_type"] in ("기초재고", "입고", "실사조정"):
-                        prior_delta += q
-                    elif t["tx_type"] == "출고":
-                        prior_delta -= q
+            prior["signed"] = prior.apply(
+                lambda r: -r["qty"] if r["tx_type"] == "출고" else r["qty"], axis=1
+            )
+            prior_map = prior.groupby("item_key")["signed"].sum().to_dict()
 
-            curr = ptx[(ptx["tx_date"] >= start_date) & (ptx["tx_date"] <= end_date)]
-            month_init = int(curr[curr["tx_type"] == "기초재고"]["qty"].sum()) if not curr.empty else 0
-            begin_q = prior_delta + month_init
-            in_q = int(curr[curr["tx_type"] == "입고"]["qty"].sum()) if not curr.empty else 0
-            out_q = int(curr[curr["tx_type"] == "출고"]["qty"].sum()) if not curr.empty else 0
-            adj_q = int(curr[curr["tx_type"] == "실사조정"]["qty"].sum()) if not curr.empty else 0
+        curr = t[(t["tx_date"] >= start_date) & (t["tx_date"] <= end_date)]
+        if curr.empty:
+            init_map: dict[str, int] = {}
+            in_map: dict[str, int] = {}
+            out_map: dict[str, int] = {}
+            adj_map: dict[str, int] = {}
+        else:
+            piv = curr.pivot_table(
+                index="item_key", columns="tx_type", values="qty", aggfunc="sum", fill_value=0
+            )
+            init_map = piv["기초재고"].to_dict() if "기초재고" in piv.columns else {}
+            in_map = piv["입고"].to_dict() if "입고" in piv.columns else {}
+            out_map = piv["출고"].to_dict() if "출고" in piv.columns else {}
+            adj_map = piv["실사조정"].to_dict() if "실사조정" in piv.columns else {}
 
-        end_q = begin_q + in_q - out_q + adj_q
-        price = int(p["unit_price"])
-        safety = int(p["safety_stock"])
-        rows.append(
-            {
-                "item_key": ikey,
-                "부품코드": code,
-                "품목명(한글)": p["part_name_ko"],
-                "품목명(영문)": p["part_name_en"],
-                "적용모델": p["model_name"],
-                "위치": p["location"],
-                "구역": p["zone"],
-                "단위": p["unit"],
-                "단가": price,
-                "안전재고": safety,
-                "기초재고": begin_q,
-                "입고": in_q,
-                "출고": out_q,
-                "실사조정": adj_q,
-                "기말재고": end_q,
-                "재고금액": end_q * price,
-                "재고상태": "부족" if end_q < safety else "정상",
-            }
+        base["기초재고"] = (
+            base["item_key"].map(prior_map).fillna(0).astype(int)
+            + base["item_key"].map(init_map).fillna(0).astype(int)
         )
-    return pd.DataFrame(rows)
+        base["입고"] = base["item_key"].map(in_map).fillna(0).astype(int)
+        base["출고"] = base["item_key"].map(out_map).fillna(0).astype(int)
+        base["실사조정"] = base["item_key"].map(adj_map).fillna(0).astype(int)
+
+    base["기말재고"] = base["기초재고"] + base["입고"] - base["출고"] + base["실사조정"]
+
+    today_str = date.today().strftime("%Y-%m-%d")
+    if res_df is not None and not res_df.empty:
+        active_res = res_df[(res_df["status"] == "예약중") & (res_df["due_date"] >= today_str)]
+        res_map = active_res.groupby("item_key")["qty"].sum().to_dict() if not active_res.empty else {}
+    else:
+        res_map = {}
+
+    base["찜수량"] = base["item_key"].map(res_map).fillna(0).astype(int)
+    base["가용재고"] = base["기말재고"] - base["찜수량"]
+    base["재고금액"] = base["기말재고"] * base["단가"]
+    base["재고상태"] = base.apply(
+        lambda r: "부족" if r["기말재고"] < r["안전재고"] else "정상", axis=1
+    )
+    return base
 
 
 def aggregate_ledger_by_part_code(df_ledger: pd.DataFrame) -> pd.DataFrame:
@@ -521,6 +748,8 @@ def aggregate_ledger_by_part_code(df_ledger: pd.DataFrame) -> pd.DataFrame:
                 "출고": "sum",
                 "실사조정": "sum",
                 "기말재고": "sum",
+                "찜수량": "sum",
+                "가용재고": "sum",
                 "재고금액": "sum",
             }
         )
@@ -566,7 +795,7 @@ def export_monthly_excel(
         cell.alignment = Alignment(horizontal="center", vertical="center")
         cell.border = thin_border
 
-    numeric_cols = {"단가", "안전재고", "기초재고", "입고", "출고", "실사조정", "기말재고", "재고금액"}
+    numeric_cols = {"단가", "안전재고", "기초재고", "입고", "출고", "실사조정", "기말재고", "찜수량", "가용재고", "재고금액"}
     c_begin = col_letter_map["기초재고"]
     c_in = col_letter_map["입고"]
     c_out = col_letter_map["출고"]
@@ -604,7 +833,7 @@ def export_monthly_excel(
             cell = ws.cell(row=total_row, column=c_idx)
             cell.border = thin_border
             cell.fill = PatternFill("solid", fgColor="F2F2F2")
-            if col_name in {"기초재고", "입고", "출고", "실사조정", "기말재고", "재고금액"}:
+            if col_name in {"기초재고", "입고", "출고", "실사조정", "기말재고", "찜수량", "가용재고", "재고금액"}:
                 col_letter = get_column_letter(c_idx)
                 cell.value = f"=SUM({col_letter}{header_row + 1}:{col_letter}{total_row - 1})"
                 cell.font = Font(bold=True)
@@ -689,6 +918,103 @@ def export_monthly_excel(
     return buf.getvalue()
 
 
+def export_tx_period_excel(
+    tx_type: str, start_str: str, end_str: str, df_filtered: pd.DataFrame
+) -> bytes:
+    is_in = tx_type == "입고"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = f"{tx_type}내역"
+
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    header_font = Font(bold=True, color="FFFFFF", size=11)
+    title_font = Font(bold=True, size=14, color="1F4E78")
+    thin_border = Border(
+        left=Side(style="thin", color="D9D9D9"),
+        right=Side(style="thin", color="D9D9D9"),
+        top=Side(style="thin", color="D9D9D9"),
+        bottom=Side(style="thin", color="D9D9D9"),
+    )
+
+    ws["A1"] = f"테크노짐 부품 {tx_type} 내역 ({start_str} ~ {end_str})"
+    ws["A1"].font = title_font
+    ws["A2"] = f"출력일시: {datetime.now().strftime('%Y-%m-%d %H:%M')} | 조회건수: {len(df_filtered):,}건"
+    ws["A2"].font = Font(size=9, color="595959")
+
+    headers = [
+        "ID",
+        "입고일자" if is_in else "출고일자",
+        "구분",
+        "부품코드",
+        "품목명(한글)",
+        "품목명(영문)",
+        "위치",
+        "구역",
+        "입고수량" if is_in else "출고수량",
+        "담당자",
+        "비고" if is_in else "고객·납품처·비고",
+        "등록시각",
+    ]
+    header_row = 4
+    for c_idx, h in enumerate(headers, start=1):
+        cell = ws.cell(row=header_row, column=c_idx, value=h)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = thin_border
+
+    if not df_filtered.empty:
+        for offset, (_, row) in enumerate(df_filtered.iterrows(), start=1):
+            r_idx = header_row + offset
+            vals = [
+                int(row["id"]),
+                row["tx_date"],
+                row["tx_type"],
+                row["part_code"],
+                row["part_name_ko"],
+                row["part_name_en"],
+                row["location"],
+                row["zone"],
+                int(row["qty"]),
+                row["worker"],
+                row["memo"],
+                row["created_at"],
+            ]
+            for c_idx, v in enumerate(vals, start=1):
+                c = ws.cell(row=r_idx, column=c_idx, value=v)
+                c.border = thin_border
+                if c_idx == 9:
+                    c.number_format = "#,##0"
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                elif c_idx in {1, 2, 3}:
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                else:
+                    c.alignment = Alignment(horizontal="left", vertical="center")
+
+        total_row = header_row + len(df_filtered) + 1
+        ws.cell(row=total_row, column=1, value="합계").font = Font(bold=True)
+        for c_idx in range(1, len(headers) + 1):
+            c = ws.cell(row=total_row, column=c_idx)
+            c.border = thin_border
+            c.fill = PatternFill("solid", fgColor="F2F2F2")
+            if c_idx == 9:
+                col_letter = get_column_letter(c_idx)
+                c.value = f"=SUM({col_letter}{header_row + 1}:{col_letter}{total_row - 1})"
+                c.font = Font(bold=True)
+                c.number_format = "#,##0"
+                c.alignment = Alignment(horizontal="right", vertical="center")
+
+    ws.freeze_panes = "A5"
+    widths = [8, 13, 8, 18, 22, 24, 12, 10, 12, 12, 30, 20]
+    for c_idx, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(c_idx)].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
 def create_part_template_excel() -> bytes:
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -753,13 +1079,13 @@ def process_bulk_tx_excel(
     up_df: pd.DataFrame,
     tx_type: str,
     parts_df: pd.DataFrame,
-    stock_map: Optional[dict[str, int]] = None,
+    avail_map: Optional[dict[str, int]] = None,
 ) -> tuple[int, list[str]]:
     date_col = "입고일자" if "입고일자" in up_df.columns else ("출고일자" if "출고일자" in up_df.columns else "일자")
     qty_col = "입고수량" if "입고수량" in up_df.columns else ("출고수량" if "출고수량" in up_df.columns else "수량")
 
     key_set = set(parts_df["item_key"].tolist()) if not parts_df.empty else set()
-    live_stock = dict(stock_map) if stock_map is not None else {}
+    live_avail = dict(avail_map) if avail_map is not None else {}
     saved = 0
     errors: list[str] = []
 
@@ -790,14 +1116,14 @@ def process_bulk_tx_excel(
             errors.append(f"{row_no}행: 수량이 1 이상이어야 합니다.")
             continue
 
-        if tx_type == "출고" and stock_map is not None:
-            cur_stk = int(live_stock.get(ikey, 0))
-            if qty_val > cur_stk:
+        if tx_type == "출고" and avail_map is not None:
+            cur_avail = int(live_avail.get(ikey, 0))
+            if qty_val > cur_avail:
                 errors.append(
-                    f"{row_no}행: '{code} ({loc or '-'}/{zn or '-'})' 현재고({cur_stk:,}) 부족으로 출고 불가 (요청: {qty_val:,})"
+                    f"{row_no}행: '{code} ({loc or '-'}/{zn or '-'})' 가용재고({cur_avail:,}) 부족으로 출고 불가 (요청: {qty_val:,})"
                 )
                 continue
-            live_stock[ikey] = cur_stk - qty_val
+            live_avail[ikey] = cur_avail - qty_val
 
         customer = str(r.get("고객명", "")).strip() if tx_type != "입고" else ""
         dest = str(r.get("납품처", "")).strip() if tx_type != "입고" else ""
@@ -907,6 +1233,8 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
                 "outbound": int(r["출고"]),
                 "adj": int(r["실사조정"]),
                 "stock": int(r["기말재고"]),
+                "reserved": int(r.get("찜수량", 0)),
+                "avail": int(r.get("가용재고", r["기말재고"])),
                 "value": int(r["재고금액"]),
             }
         )
@@ -1050,6 +1378,14 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
     padding: 3px 8px;
     border-radius: 6px;
   }}
+  .badge-res {{
+    background: #fef3c7;
+    color: #b45309;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 6px;
+  }}
   .badge-model {{
     color: #64748b;
     font-size: 11px;
@@ -1061,7 +1397,7 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
     border: 1px solid #e2e8f0;
     border-radius: 10px;
     padding: 7px 12px;
-    min-width: 74px;
+    min-width: 82px;
   }}
   .stock-label {{
     font-size: 10px;
@@ -1079,6 +1415,12 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
     font-weight: 500;
     color: #64748b;
     margin-left: 2px;
+  }}
+  .avail-sub {{
+    font-size: 10.5px;
+    color: #b45309;
+    font-weight: 600;
+    margin-top: 2px;
   }}
   .table-wrap {{
     overflow-x: auto;
@@ -1107,6 +1449,8 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
   }}
   tr:hover td {{ background: #f8fafc; }}
   .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  .res-col {{ color: #b45309; font-weight: 600; }}
+  .avail-col {{ color: #1d4ed8; font-weight: 700; }}
   .empty {{
     text-align: center;
     padding: 32px 12px;
@@ -1135,6 +1479,8 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
   <div class="summary-bar">
     <div class="stat-pill">조회 품목 <strong id="cnt_items">0</strong>건</div>
     <div class="stat-pill">총 현재고 <strong id="cnt_qty">0</strong>개</div>
+    <div class="stat-pill">총 찜(예약) <strong id="cnt_res">0</strong>개</div>
+    <div class="stat-pill">총 가용재고 <strong id="cnt_avail">0</strong>개</div>
     <div class="stat-pill">재고금액 <strong id="cnt_val">0</strong>원</div>
   </div>
 
@@ -1173,13 +1519,17 @@ function render() {{
     return true;
   }});
 
-  let totalQty = 0, totalVal = 0;
+  let totalQty = 0, totalRes = 0, totalAvail = 0, totalVal = 0;
   for (const r of filtered) {{
     totalQty += r.stock;
+    totalRes += r.reserved;
+    totalAvail += r.avail;
     totalVal += r.value;
   }}
   document.getElementById("cnt_items").textContent = filtered.length.toLocaleString();
   document.getElementById("cnt_qty").textContent = totalQty.toLocaleString();
+  document.getElementById("cnt_res").textContent = totalRes.toLocaleString();
+  document.getElementById("cnt_avail").textContent = totalAvail.toLocaleString();
   document.getElementById("cnt_val").textContent = totalVal.toLocaleString();
 
   const area = document.getElementById("result_area");
@@ -1194,6 +1544,8 @@ function render() {{
       const subEn = (r.ko && r.en) ? `<span class="title-en">(${{esc(r.en)}})</span>` : "";
       const locTxt = (r.loc || "-") + " / " + (r.zone || "-");
       const modelTxt = r.model ? `<span class="badge-model">모델: ${{esc(r.model)}}</span>` : "";
+      const resBadge = r.reserved > 0 ? `<span class="badge-res">찜 ${{r.reserved.toLocaleString()}}</span>` : "";
+      const availLine = r.reserved > 0 ? `<div class="avail-sub">가용 ${{r.avail.toLocaleString()}}</div>` : "";
       return `
         <div class="card">
           <div class="card-left">
@@ -1201,12 +1553,14 @@ function render() {{
             <div class="meta-row">
               <span class="badge-code">${{esc(r.code)}}</span>
               <span class="badge-loc">📍 ${{esc(locTxt)}}</span>
+              ${{resBadge}}
               ${{modelTxt}}
             </div>
           </div>
           <div class="card-right">
             <div class="stock-label">현재고</div>
             <div class="stock-num">${{r.stock.toLocaleString()}}<span class="stock-unit">${{esc(r.unit)}}</span></div>
+            ${{availLine}}
           </div>
         </div>`;
     }}).join("") + '</div>';
@@ -1225,6 +1579,8 @@ function render() {{
         <td class="num">${{r.inbound.toLocaleString()}}</td>
         <td class="num">${{r.outbound.toLocaleString()}}</td>
         <td class="num"><strong>${{r.stock.toLocaleString()}}</strong></td>
+        <td class="num res-col">${{r.reserved > 0 ? r.reserved.toLocaleString() : "-"}}</td>
+        <td class="num avail-col">${{r.avail.toLocaleString()}}</td>
         <td class="num">${{r.value.toLocaleString()}}</td>
       </tr>`).join("");
     area.innerHTML = `
@@ -1235,7 +1591,7 @@ function render() {{
               <th>부품코드</th><th>품목명(한글)</th><th>품목명(영문)</th><th>적용모델</th>
               <th>위치</th><th>구역</th><th>단위</th><th class="num">단가</th>
               <th class="num">기초</th><th class="num">입고</th><th class="num">출고</th>
-              <th class="num">현재고</th><th class="num">재고금액</th>
+              <th class="num">현재고</th><th class="num">찜(예약)</th><th class="num">가용재고</th><th class="num">재고금액</th>
             </tr>
           </thead>
           <tbody>${{rowsHtml}}</tbody>
@@ -1252,10 +1608,235 @@ render();
 </body>
 </html>
 """
-    components.html(html, height=640, scrolling=True)
+    components.html(html, height=620, scrolling=True)
 
 
-def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFrame) -> None:
+def render_quick_reserve_box(
+    df_parts: pd.DataFrame,
+    df_ledger_now: pd.DataFrame,
+    df_res: pd.DataFrame,
+) -> None:
+    """현 재고 탭 하단에서 부품을 바로 찜(예약)할 수 있는 안전장치 포함 입력창."""
+    if df_parts.empty:
+        return
+
+    with st.expander("🙋 현장 AS 부품 찜하기 (최대 7일 예약 · 기한 경과 시 자동 해제)"):
+        st.caption(
+            f"사용 예정인 부품을 미리 찜해두면 다른 직원의 중복 출고·예약을 막을 수 있습니다. (방치 방지를 위해 최대 {MAX_RESERVE_DAYS}일까지만 예약 가능하며, 사용예정일이 지나면 자동 해제됩니다.)"
+        )
+        stock_map = dict(zip(df_ledger_now["item_key"], df_ledger_now["기말재고"]))
+        avail_map = dict(zip(df_ledger_now["item_key"], df_ledger_now["가용재고"]))
+
+        unique_codes = df_parts["part_code"].unique().tolist()
+        name_to_code: dict[str, str] = {}
+        name_options: list[str] = []
+        for code in unique_codes:
+            sub = df_parts[df_parts["part_code"] == code].iloc[0]
+            name_txt = f"{sub['part_name_ko'] or ''} / {sub['part_name_en'] or ''}".strip(" /")
+            lbl = f"{name_txt} ({code})"
+            name_options.append(lbl)
+            name_to_code[lbl] = code
+
+        if "res_active_code" not in st.session_state:
+            st.session_state["res_active_code"] = None
+
+        def _on_res_code() -> None:
+            v = st.session_state.get("res_code_sel")
+            if v is not None:
+                st.session_state["res_active_code"] = v
+                st.session_state["res_name_sel"] = None
+            elif st.session_state.get("res_name_sel") is None:
+                st.session_state["res_active_code"] = None
+
+        def _on_res_name() -> None:
+            v = st.session_state.get("res_name_sel")
+            if v is not None:
+                st.session_state["res_active_code"] = name_to_code[v]
+                st.session_state["res_code_sel"] = None
+            elif st.session_state.get("res_code_sel") is None:
+                st.session_state["res_active_code"] = None
+
+        r1, r2, r3, r4 = st.columns([1.3, 1.5, 1.6, 0.8])
+        r1.selectbox(
+            "품목코드 검색",
+            unique_codes,
+            index=None,
+            placeholder="코드 일부 입력",
+            key="res_code_sel",
+            on_change=_on_res_code,
+        )
+        r2.selectbox(
+            "품목명 검색 (한글/영문)",
+            name_options,
+            index=None,
+            placeholder="품목명 일부 입력",
+            key="res_name_sel",
+            on_change=_on_res_name,
+        )
+
+        sel_code = st.session_state.get("res_active_code")
+        sel_row = None
+        if sel_code and sel_code in set(unique_codes):
+            matched = df_parts[df_parts["part_code"] == sel_code]
+            loc_opts = {}
+            for _, row in matched.iterrows():
+                cur_stk = int(stock_map.get(row["item_key"], 0))
+                cur_avail = int(avail_map.get(row["item_key"], 0))
+                loc_lbl = f"{row['location'] or '-'} / {row['zone'] or '-'} (가용: {cur_avail:,} / 실재고: {cur_stk:,})"
+                loc_opts[loc_lbl] = row
+            sel_loc_lbl = r3.selectbox("위치 / 구역 선택", list(loc_opts.keys()), key="res_loc_sel")
+            sel_row = loc_opts[sel_loc_lbl]
+        else:
+            r3.selectbox("위치 / 구역 선택", ["품목을 먼저 선택하세요"], disabled=True, key="res_loc_dis")
+
+        res_qty = r4.number_input("찜 수량", min_value=1, value=1, step=1, key="res_qty")
+
+        f1, f2, f3, f4 = st.columns([1.1, 1.3, 1.1, 1.5])
+        res_worker = f1.text_input("AS 담당자 *", placeholder="예: 김기사", key="res_worker")
+        res_cust = f2.text_input("현장 / 고객명", placeholder="예: 신세계 강남점", key="res_cust")
+        today_d = date.today()
+        res_due = f3.date_input(
+            f"사용예정일 (최대 {MAX_RESERVE_DAYS}일)",
+            value=today_d + timedelta(days=2),
+            min_value=today_d,
+            max_value=today_d + timedelta(days=MAX_RESERVE_DAYS),
+            format="YYYY-MM-DD",
+            key="res_due",
+        )
+        res_memo = f4.text_input("메모", placeholder="예: 오후 방문 교체 예정", key="res_memo")
+
+        if sel_row is not None:
+            cur_avail = int(avail_map.get(sel_row["item_key"], 0))
+            if res_worker.strip() and not df_res.empty:
+                dup_mine = df_res[
+                    (df_res["status"] == "예약중")
+                    & (df_res["item_key"] == sel_row["item_key"])
+                    & (df_res["worker"].str.strip() == res_worker.strip())
+                ]
+                if not dup_mine.empty:
+                    st.warning(
+                        f"안내: {res_worker.strip()}님이 이미 동일 품목/위치에 {int(dup_mine['qty'].sum()):,}개 찜해둔 내역이 있습니다."
+                    )
+
+            if st.button("🙋 이 부품 찜하기 확정", type="primary", key="btn_save_res"):
+                if not res_worker.strip():
+                    st.error("방치 방지를 위해 AS 담당자 이름을 반드시 입력해 주세요.")
+                elif int(res_qty) > cur_avail:
+                    st.error(f"찜 불가: 현재 가용재고({cur_avail:,} {sel_row['unit']})가 부족합니다.")
+                else:
+                    add_reservation(
+                        res_date=today_d.strftime("%Y-%m-%d"),
+                        due_date=res_due.strftime("%Y-%m-%d"),
+                        item_key=sel_row["item_key"],
+                        part_code=sel_row["part_code"],
+                        qty=int(res_qty),
+                        worker=res_worker,
+                        customer=res_cust,
+                        memo=res_memo,
+                    )
+                    st.success(
+                        f"{res_worker.strip()}님 명의로 {sel_row['part_code']} {int(res_qty)}개 찜이 등록되었습니다! (만료일: {res_due.strftime('%Y-%m-%d')})"
+                    )
+                    st.rerun()
+
+
+def render_reservations_tab(
+    df_res: pd.DataFrame,
+    df_ledger_now: pd.DataFrame,
+) -> None:
+    st.subheader("📌 현장 AS 부품 찜(예약) 현황")
+    st.caption(
+        f"찜한 부품은 사용예정일이 지나면 자동으로 해제되어 가용재고로 복구됩니다. (최대 예약 {MAX_RESERVE_DAYS}일)"
+    )
+
+    today_d = date.today()
+    today_str = today_d.strftime("%Y-%m-%d")
+    active_df = df_res[df_res["status"] == "예약중"].copy() if not df_res.empty else pd.DataFrame()
+    history_df = df_res[df_res["status"] != "예약중"].copy() if not df_res.empty else pd.DataFrame()
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("진행 중 찜 건수", f"{len(active_df):,}건")
+    m2.metric("총 예약 수량", f"{int(active_df['qty'].sum()) if not active_df.empty else 0:,}개")
+    due_today_cnt = int((active_df["due_date"] == today_str).sum()) if not active_df.empty else 0
+    m3.metric("오늘 사용예정 (마감)", f"{due_today_cnt:,}건")
+
+    if active_df.empty:
+        st.info("현재 진행 중인 부품 찜(예약) 내역이 없습니다. [📱 현 재고] 탭에서 바로 찜할 수 있습니다.")
+    else:
+        stock_map = dict(zip(df_ledger_now["item_key"], df_ledger_now["기말재고"]))
+        for _, row in active_df.iterrows():
+            res_id = int(row["id"])
+            try:
+                due_d = datetime.strptime(str(row["due_date"])[:10], "%Y-%m-%d").date()
+                d_diff = (due_d - today_d).days
+            except Exception:
+                d_diff = 0
+
+            if d_diff <= 0:
+                dday_badge = "🔴 오늘 마감"
+            elif d_diff == 1:
+                dday_badge = "🟠 D-1"
+            else:
+                dday_badge = f"🟢 D-{d_diff}"
+
+            title_txt = row["part_name_ko"] or row["part_name_en"] or row["part_code"]
+            loc_txt = f"{row['location'] or '-'} / {row['zone'] or '-'}"
+            cust_txt = f" | 현장: {row['customer']}" if row["customer"] else ""
+            memo_txt = f" | 메모: {row['memo']}" if row["memo"] else ""
+
+            with st.container(border=True):
+                c_info, c_act1, c_act2 = st.columns([3.4, 1.1, 0.9])
+                with c_info:
+                    st.markdown(
+                        f"**{title_txt}** (`{row['part_code']}`) · **{int(row['qty']):,} {row['unit']}** &nbsp; {dday_badge}"
+                    )
+                    st.caption(
+                        f"담당자: **{row['worker']}** | 위치: {loc_txt} | 사용예정일: {row['due_date']}{cust_txt}{memo_txt}"
+                    )
+                with c_act1:
+                    if st.button("✅ 출고 확정", key=f"res_fulfill_{res_id}", type="primary", use_container_width=True):
+                        cur_stk = int(stock_map.get(row["item_key"], 0))
+                        if int(row["qty"]) > cur_stk:
+                            st.error(f"실재고({cur_stk:,}) 부족으로 출고 확정할 수 없습니다.")
+                        else:
+                            fulfill_reservation(res_id, today_str)
+                            st.success(f"{row['part_code']} {int(row['qty'])}개 출고 처리 및 찜 완료!")
+                            st.rerun()
+                with c_act2:
+                    if st.button("❌ 찜 취소", key=f"res_cancel_{res_id}", use_container_width=True):
+                        update_reservation_status(res_id, "취소")
+                        st.success("찜이 취소되어 가용재고로 복구되었습니다.")
+                        st.rerun()
+
+    if not history_df.empty:
+        with st.expander("최근 처리된 찜 이력 (출고완료 · 취소 · 만료자동해제)"):
+            hist_view = history_df[
+                ["id", "res_date", "due_date", "part_code", "part_name_ko", "location", "zone", "qty", "worker", "customer", "status", "updated_at"]
+            ].rename(
+                columns={
+                    "id": "ID",
+                    "res_date": "예약일",
+                    "due_date": "사용예정일",
+                    "part_code": "부품코드",
+                    "part_name_ko": "품목명(한글)",
+                    "location": "위치",
+                    "zone": "구역",
+                    "qty": "수량",
+                    "worker": "담당자",
+                    "customer": "현장/고객",
+                    "status": "처리상태",
+                    "updated_at": "처리시각",
+                }
+            )
+            st.dataframe(hist_view, use_container_width=True, hide_index=True)
+
+
+def render_tx_tab(
+    tx_type: str,
+    df_parts: pd.DataFrame,
+    df_ledger_now: pd.DataFrame,
+    df_all_tx: pd.DataFrame,
+) -> None:
     is_in = tx_type == "입고"
     date_label = "입고일자" if is_in else "출고일자"
     qty_label = "입고수량" if is_in else "출고수량"
@@ -1273,7 +1854,6 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
         st.warning("먼저 [📦 부품 리스트 관리] 탭에서 부품을 등록해 주세요.")
         return
 
-    # 1) 상단 전표 정보
     st.subheader(f"1. {tx_type} 기본 정보")
     if is_in:
         h1, h2, h3 = st.columns([1.2, 1.2, 2.0])
@@ -1292,13 +1872,22 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
 
     st.divider()
 
-    # 2) 하단 품목 선택 (품목코드 / 품목명 분리 검색 + 처음에는 빈칸)
     st.subheader(f"2. {tx_type} 품목 입력")
 
     stock_map = (
         dict(zip(df_ledger_now["item_key"], df_ledger_now["기말재고"]))
         if not df_ledger_now.empty
         else {}
+    )
+    res_map = (
+        dict(zip(df_ledger_now["item_key"], df_ledger_now["찜수량"]))
+        if not df_ledger_now.empty and "찜수량" in df_ledger_now.columns
+        else {}
+    )
+    avail_map = (
+        dict(zip(df_ledger_now["item_key"], df_ledger_now["가용재고"]))
+        if not df_ledger_now.empty and "가용재고" in df_ledger_now.columns
+        else stock_map
     )
 
     unique_codes = df_parts["part_code"].unique().tolist()
@@ -1354,7 +1943,12 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
         loc_options = {}
         for _, r in matched_rows.iterrows():
             cur_stk = int(stock_map.get(r["item_key"], 0))
-            loc_lbl = f"{r['location'] or '-'} / {r['zone'] or '-'} (현재고: {cur_stk:,} {r['unit']})"
+            cur_res = int(res_map.get(r["item_key"], 0))
+            cur_avail = int(avail_map.get(r["item_key"], cur_stk))
+            if not is_in and cur_res > 0:
+                loc_lbl = f"{r['location'] or '-'} / {r['zone'] or '-'} (가용: {cur_avail:,} / 찜: {cur_res:,} / 실재고: {cur_stk:,})"
+            else:
+                loc_lbl = f"{r['location'] or '-'} / {r['zone'] or '-'} (현재고: {cur_stk:,} {r['unit']})"
             loc_options[loc_lbl] = r
         selected_loc_label = p3.selectbox(
             "위치 / 구역 선택",
@@ -1376,8 +1970,11 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
         ko_disp = sel_row["part_name_ko"] or "-"
         en_disp = sel_row["part_name_en"] or "-"
         cur_stk_disp = int(stock_map.get(sel_row["item_key"], 0))
+        cur_res_disp = int(res_map.get(sel_row["item_key"], 0))
+        cur_avail_disp = int(avail_map.get(sel_row["item_key"], cur_stk_disp))
+        res_note = f" | **찜:** {cur_res_disp:,} | **가용재고:** {cur_avail_disp:,}" if cur_res_disp > 0 else ""
         st.caption(
-            f"선택된 품목: **`{sel_row['part_code']}`** | **한글:** {ko_disp} | **영문:** {en_disp} | **모델:** {sel_row['model_name'] or '-'} | **현재고:** {cur_stk_disp:,} {sel_row['unit']}"
+            f"선택된 품목: **`{sel_row['part_code']}`** | **한글:** {ko_disp} | **영문:** {en_disp} | **모델:** {sel_row['model_name'] or '-'} | **현재고:** {cur_stk_disp:,} {sel_row['unit']}{res_note}"
         )
 
     cart = st.session_state[cart_key]
@@ -1386,13 +1983,15 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
         st.write("")
         st.write("")
         if st.button("➕ 추가", disabled=(sel_row is None), key=f"{tx_type}_add_line"):
-            cur_stk = int(stock_map.get(sel_row["item_key"], 0))
+            cur_avail = int(avail_map.get(sel_row["item_key"], 0))
+            cur_res = int(res_map.get(sel_row["item_key"], 0))
             in_cart_qty = sum(
                 int(item[qty_label]) for item in cart if item["item_key"] == sel_row["item_key"]
             )
-            if not is_in and (in_cart_qty + int(qty_val) > cur_stk):
+            if not is_in and (in_cart_qty + int(qty_val) > cur_avail):
+                extra_msg = f" (찜 {cur_res:,}개 제외)" if cur_res > 0 else ""
                 st.error(
-                    f"출고 불가: 현재고({cur_stk:,} {sel_row['unit']})보다 출고수량(목록 포함 {in_cart_qty + int(qty_val):,})이 많아 마이너스 재고가 됩니다."
+                    f"출고 불가: 가용재고({cur_avail:,} {sel_row['unit']}{extra_msg})보다 출고수량(목록 포함 {in_cart_qty + int(qty_val):,})이 많습니다."
                 )
             else:
                 cart.append(
@@ -1407,7 +2006,6 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
                     }
                 )
 
-    # 3) 담긴 품목 리스트 미리보기 & 저장
     if cart:
         st.markdown(f"**📋 {tx_type} 예정 내역 ({len(cart)}건)**")
         cart_df = pd.DataFrame(cart).drop(columns=["item_key"], errors="ignore")
@@ -1415,19 +2013,18 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
 
         b1, b2, _ = st.columns([1.2, 1.0, 3])
         if b1.button(f"💾 {tx_type} 내역 일괄 저장", type="primary", key=f"{tx_type}_save_cart"):
-            # 출고 전 최종 재고 재확인 (마이너스 재고 원천 차단)
             shortage_msgs = []
             if not is_in:
                 needed_by_key: dict[str, int] = {}
                 for item in cart:
                     needed_by_key[item["item_key"]] = needed_by_key.get(item["item_key"], 0) + int(item[qty_label])
                 for ikey, need_q in needed_by_key.items():
-                    cur_stk = int(stock_map.get(ikey, 0))
-                    if need_q > cur_stk:
-                        shortage_msgs.append(f"'{ikey}' 현재고({cur_stk:,}) < 요청({need_q:,})")
+                    cur_avail = int(avail_map.get(ikey, 0))
+                    if need_q > cur_avail:
+                        shortage_msgs.append(f"'{ikey}' 가용재고({cur_avail:,}) < 요청({need_q:,})")
 
             if shortage_msgs:
-                st.error("출고 불가 (마이너스 재고 발생): " + ", ".join(shortage_msgs))
+                st.error("출고 불가 (가용재고 부족): " + ", ".join(shortage_msgs))
             else:
                 full_memo = format_tx_memo(customer, destination, memo)
                 for item in cart:
@@ -1448,10 +2045,12 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
             st.rerun()
     elif sel_row is not None:
         if st.button(f"💾 위 1건 바로 {tx_type} 저장", type="primary", key=f"{tx_type}_save_single"):
-            cur_stk = int(stock_map.get(sel_row["item_key"], 0))
-            if not is_in and int(qty_val) > cur_stk:
+            cur_avail = int(avail_map.get(sel_row["item_key"], 0))
+            cur_res = int(res_map.get(sel_row["item_key"], 0))
+            if not is_in and int(qty_val) > cur_avail:
+                extra_msg = f" (찜 {cur_res:,}개 제외 — 본인이 찜한 건이라면 [📌 찜(예약) 현황] 탭에서 '출고 확정'을 눌러주세요.)" if cur_res > 0 else ""
                 st.error(
-                    f"출고 불가: 현재고({cur_stk:,} {sel_row['unit']})보다 출고수량({int(qty_val):,})이 많아 마이너스 재고가 됩니다."
+                    f"출고 불가: 가용재고({cur_avail:,} {sel_row['unit']})보다 출고수량({int(qty_val):,})이 많습니다.{extra_msg}"
                 )
             else:
                 full_memo = format_tx_memo(customer, destination, memo)
@@ -1469,7 +2068,6 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
 
     st.divider()
 
-    # 4) 엑셀 일괄 업로드
     with st.expander(f"📥 {tx_type} 엑셀 일괄 업로드"):
         st.download_button(
             label=f"📄 {tx_type} 일괄 업로드 양식 받기",
@@ -1486,7 +2084,7 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
                     st.error("엑셀에 '부품코드' 열이 반드시 포함되어야 합니다.")
                 else:
                     if st.button(f"{tx_type} 엑셀 일괄 반영", key=f"{tx_type}_upload_btn"):
-                        saved_cnt, errs = process_bulk_tx_excel(up_df, tx_type, df_parts, stock_map)
+                        saved_cnt, errs = process_bulk_tx_excel(up_df, tx_type, df_parts, avail_map)
                         if saved_cnt > 0:
                             st.success(f"{tx_type} {saved_cnt}건이 반영되었습니다.")
                         for e in errs:
@@ -1496,31 +2094,83 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
             except Exception as exc:
                 st.error(f"엑셀 처리 중 오류: {exc}")
 
-    # 5) 최근 이력 및 삭제
-    st.subheader(f"최근 {tx_type} 이력")
-    df_hist = fetch_transactions(tx_type=tx_type)
+    st.subheader(f"🔎 {tx_type} 내역 기간 조회 및 엑셀 다운로드")
+    df_hist = df_all_tx[df_all_tx["tx_type"] == tx_type] if not df_all_tx.empty else pd.DataFrame()
     if df_hist.empty:
         st.info(f"등록된 {tx_type} 내역이 없습니다.")
     else:
-        hist_rename = {
-            "id": "ID",
-            "tx_date": date_label,
-            "tx_type": "구분",
-            "part_code": "부품코드",
-            "part_name_ko": "품목명(한글)",
-            "part_name_en": "품목명(영문)",
-            "location": "위치",
-            "zone": "구역",
-            "qty": qty_label,
-            "worker": "담당자",
-            "memo": "비고" if is_in else "고객·납품처·비고",
-            "created_at": "등록시각",
-        }
-        st.dataframe(
-            df_hist.drop(columns=["item_key"], errors="ignore").rename(columns=hist_rename),
-            use_container_width=True,
-            hide_index=True,
+        today_d = date.today()
+        q1, q2, q3 = st.columns([1.1, 1.1, 2.0])
+        start_d = q1.date_input(
+            "조회 시작일",
+            value=today_d.replace(day=1),
+            format="YYYY-MM-DD",
+            key=f"{tx_type}_q_start",
         )
+        end_d = q2.date_input(
+            "조회 종료일",
+            value=today_d,
+            format="YYYY-MM-DD",
+            key=f"{tx_type}_q_end",
+        )
+        q_kw = q3.text_input(
+            "키워드 필터 (선택)",
+            placeholder="부품코드, 품목명, 담당자, 고객·비고 일부 입력",
+            key=f"{tx_type}_q_kw",
+        )
+
+        s_str = start_d.strftime("%Y-%m-%d")
+        e_str = end_d.strftime("%Y-%m-%d")
+        df_period = df_hist[(df_hist["tx_date"] >= s_str) & (df_hist["tx_date"] <= e_str)].copy()
+        if q_kw.strip():
+            kw_low = q_kw.strip().lower()
+            mask = (
+                df_period["part_code"].str.lower().str.contains(kw_low, na=False)
+                | df_period["part_name_ko"].str.lower().str.contains(kw_low, na=False)
+                | df_period["part_name_en"].str.lower().str.contains(kw_low, na=False)
+                | df_period["worker"].str.lower().str.contains(kw_low, na=False)
+                | df_period["memo"].str.lower().str.contains(kw_low, na=False)
+            )
+            df_period = df_period[mask]
+
+        s1, s2, s3 = st.columns([1.0, 1.0, 2.2])
+        s1.metric("조회 건수", f"{len(df_period):,}건")
+        s2.metric(f"총 {qty_label}", f"{int(df_period['qty'].sum()) if not df_period.empty else 0:,}개")
+        with s3:
+            st.write("")
+            if not df_period.empty:
+                period_xlsx = export_tx_period_excel(tx_type, s_str, e_str, df_period)
+                st.download_button(
+                    label=f"📥 조회 기간 {tx_type} 내역 엑셀(.xlsx) 받기",
+                    data=period_xlsx,
+                    file_name=f"technogym_{tx_type}내역_{s_str}_{e_str}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key=f"{tx_type}_period_dl",
+                )
+
+        if df_period.empty:
+            st.info(f"{s_str} ~ {e_str} 기간에 해당하는 {tx_type} 내역이 없습니다.")
+        else:
+            hist_rename = {
+                "id": "ID",
+                "tx_date": date_label,
+                "tx_type": "구분",
+                "part_code": "부품코드",
+                "part_name_ko": "품목명(한글)",
+                "part_name_en": "품목명(영문)",
+                "location": "위치",
+                "zone": "구역",
+                "qty": qty_label,
+                "worker": "담당자",
+                "memo": "비고" if is_in else "고객·납품처·비고",
+                "created_at": "등록시각",
+            }
+            st.dataframe(
+                df_period.drop(columns=["item_key"], errors="ignore").rename(columns=hist_rename),
+                use_container_width=True,
+                hide_index=True,
+            )
+
         with st.expander("오입력 내역 삭제"):
             del_id = st.number_input("삭제할 내역 ID", min_value=1, step=1, key=f"{tx_type}_del_id")
             if st.button("선택한 ID 삭제", key=f"{tx_type}_del_btn"):
@@ -1562,19 +2212,37 @@ def render_app() -> None:
 
     storage_badge = "☁️ Google Sheets 실시간 연동 (24시간 접속)" if use_gsheet_api() else "💻 로컬 DB 모드"
     st.title("🛠️ 테크노짐 부품 관리 ERP")
-    st.caption(f"{storage_badge} · 실시간 현재고 및 입·출고 관리")
+    st.caption(f"{storage_badge} · 실시간 현재고 · 현장 AS 찜(예약) · 입·출고 관리")
 
     df_parts = fetch_parts()
-    today_ym = date.today().strftime("%Y-%m")
-    df_ledger_now = get_monthly_ledger(today_ym)
+    df_all_tx = fetch_transactions(parts_df=df_parts)
+    df_res = fetch_reservations(parts_df=df_parts)
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(
-        ["📱 현 재고", "📥 입고 입력", "📤 출고 입력", "📦 부품 리스트 관리", "⚙️ 설정 · 백업"]
+    today_str = date.today().strftime("%Y-%m-%d")
+    if not df_res.empty:
+        overdue = df_res[(df_res["status"] == "예약중") & (df_res["due_date"] < today_str)]
+        if not overdue.empty:
+            expired_cnt = expire_overdue_reservations(today_str)
+            if expired_cnt > 0:
+                st.info(f"사용예정일이 지난 방치 찜 {expired_cnt}건을 자동 해제해 가용재고로 복구했습니다.")
+                df_res = fetch_reservations(parts_df=df_parts)
+
+    today_ym = date.today().strftime("%Y-%m")
+    start_m, end_m = month_bounds(today_ym)
+    df_ledger_now = get_monthly_ledger(today_ym, parts_df=df_parts, tx_df=df_all_tx, res_df=df_res)
+    df_month_tx = (
+        df_all_tx[(df_all_tx["tx_date"] >= start_m) & (df_all_tx["tx_date"] <= end_m)]
+        if not df_all_tx.empty
+        else df_all_tx
     )
 
-    # ------------------------------------------------------------------
-    # TAB 1: 실시간 현 재고 (Enter 없이 즉시 검색 + 지우면 전체 자동 복원)
-    # ------------------------------------------------------------------
+    active_res_cnt = int((df_res["status"] == "예약중").sum()) if not df_res.empty else 0
+    res_tab_label = f"📌 찜(예약) 현황 ({active_res_cnt})" if active_res_cnt > 0 else "📌 찜(예약) 현황"
+
+    tab1, tab_res, tab2, tab3, tab4, tab5 = st.tabs(
+        ["📱 현 재고", res_tab_label, "📥 입고 입력", "📤 출고 입력", "📦 부품 리스트 관리", "⚙️ 설정 · 백업"]
+    )
+
     with tab1:
         top_c1, top_c2 = st.columns([1.4, 2.0])
         with top_c1:
@@ -1588,12 +2256,12 @@ def render_app() -> None:
             group_by_code = st.checkbox("같은 품번 전체 위치 합산 보기", value=False)
 
         df_ledger = aggregate_ledger_by_part_code(df_ledger_now) if group_by_code else df_ledger_now
-        df_month_tx = fetch_transactions(year_month=today_ym)
 
         if df_ledger.empty:
             st.info("표시할 부품 데이터가 없습니다. [📦 부품 리스트 관리] 탭에서 부품을 등록해 주세요.")
         else:
             render_live_stock_viewer(df_ledger, view_mode)
+            render_quick_reserve_box(df_parts, df_ledger_now, df_res)
 
             excel_bytes = export_monthly_excel(today_ym, df_ledger_now, df_month_tx, df_parts)
             st.download_button(
@@ -1603,21 +2271,15 @@ def render_app() -> None:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
-    # ------------------------------------------------------------------
-    # TAB 2: 입고 입력
-    # ------------------------------------------------------------------
+    with tab_res:
+        render_reservations_tab(df_res, df_ledger_now)
+
     with tab2:
-        render_tx_tab("입고", df_parts, df_ledger_now)
+        render_tx_tab("입고", df_parts, df_ledger_now, df_all_tx)
 
-    # ------------------------------------------------------------------
-    # TAB 3: 출고 입력
-    # ------------------------------------------------------------------
     with tab3:
-        render_tx_tab("출고", df_parts, df_ledger_now)
+        render_tx_tab("출고", df_parts, df_ledger_now, df_all_tx)
 
-    # ------------------------------------------------------------------
-    # TAB 4: 부품 리스트 관리
-    # ------------------------------------------------------------------
     with tab4:
         col_left, col_right = st.columns([1.2, 1])
 
@@ -1744,14 +2406,12 @@ def render_app() -> None:
                     else:
                         st.error(msg)
 
-    # ------------------------------------------------------------------
-    # TAB 5: 설정 · 백업
-    # ------------------------------------------------------------------
     with tab5:
         st.subheader("24시간 접속 · 데이터 새로고침")
         st.markdown(
             """
-            - **Google Sheets 실시간 연동**: 입력한 모든 데이터는 구글 시트(`parts`, `transactions`)에 즉시 저장됩니다.
+            - **Google Sheets 실시간 연동**: 입력한 모든 데이터는 구글 시트(`parts`, `transactions`, `reservations`)에 즉시 저장됩니다.
+            - **찜(예약) 방치 방지 규칙**: 찜은 최대 7일까지만 등록 가능하며, 사용예정일이 지나면 자동 해제되어 가용재고로 복구됩니다.
             - **모바일 사용 팁**: 스마트폰 브라우저에서 이 페이지를 연 뒤 **홈 화면에 추가**를 누르면 앱처럼 바로 열어 재고를 확인할 수 있습니다.
             """
         )
