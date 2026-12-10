@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import io
+import json
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ from openpyxl.utils import get_column_letter
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 DB_PATH = Path(__file__).parent / "technogym_parts.db"
 TX_TYPES = ["입고", "출고", "기초재고", "실사조정"]
@@ -720,11 +722,14 @@ def create_tx_template_excel(tx_type: str) -> bytes:
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = f"{tx_type}_일괄등록_양식"
-    date_col = "입고일자" if tx_type == "입고" else "출고일자"
-    qty_col = "입고수량" if tx_type == "입고" else "출고수량"
-    headers = [date_col, "고객명", "납품처", "부품코드", "위치", "구역", qty_col, "담당자", "비고"]
-    ws.append(headers)
-    ws.append([date.today().strftime("%Y-%m-%d"), "(주)신세계", "강남점", "TG-BELT-001", "B-20", "B", 2, "김건희", "예시(삭제 후 사용)"])
+    if tx_type == "입고":
+        headers = ["입고일자", "부품코드", "위치", "구역", "입고수량", "담당자", "비고"]
+        ws.append(headers)
+        ws.append([date.today().strftime("%Y-%m-%d"), "TG-BELT-001", "B-20", "B", 2, "홍길동", "본사 정기 입고"])
+    else:
+        headers = ["출고일자", "고객명", "납품처", "부품코드", "위치", "구역", "출고수량", "담당자", "비고"]
+        ws.append(headers)
+        ws.append([date.today().strftime("%Y-%m-%d"), "(주)신세계", "강남점", "TG-BELT-001", "B-20", "B", 2, "김건희", "예시(삭제 후 사용)"])
     for c_idx in range(1, len(headers) + 1):
         ws.cell(row=1, column=c_idx).font = Font(bold=True)
         ws.column_dimensions[get_column_letter(c_idx)].width = 16
@@ -764,7 +769,6 @@ def process_bulk_tx_excel(
 
         ikey = make_item_key(code, loc, zn)
         if ikey not in key_set:
-            # 위치·구역이 비어있고 해당 품번이 마스터에 1개만 있다면 자동 매칭
             matches = parts_df[parts_df["part_code"] == code] if not parts_df.empty else pd.DataFrame()
             if not loc and not zn and len(matches) == 1:
                 ikey = str(matches.iloc[0]["item_key"])
@@ -782,8 +786,8 @@ def process_bulk_tx_excel(
             errors.append(f"{row_no}행: 수량이 1 이상이어야 합니다.")
             continue
 
-        customer = str(r.get("고객명", "")).strip()
-        dest = str(r.get("납품처", "")).strip()
+        customer = str(r.get("고객명", "")).strip() if tx_type != "입고" else ""
+        dest = str(r.get("납품처", "")).strip() if tx_type != "입고" else ""
         worker = str(r.get("담당자", "")).strip()
         note = str(r.get("비고", "")).strip()
 
@@ -871,6 +875,341 @@ def process_bulk_excel_rows(up_df: pd.DataFrame, existing_keys: set[str], init_d
     return saved_count, merged_dup_count
 
 
+def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
+    """Enter 없이 한 글자만 입력해도 실시간으로 카드·표가 필터링되는 컴포넌트"""
+    records = []
+    for _, r in df_ledger.iterrows():
+        records.append(
+            {
+                "code": str(r["부품코드"]),
+                "ko": str(r["품목명(한글)"]),
+                "en": str(r["품목명(영문)"]),
+                "model": str(r["적용모델"]),
+                "loc": str(r["위치"]),
+                "zone": str(r["구역"]),
+                "unit": str(r["단위"]),
+                "price": int(r["단가"]),
+                "begin": int(r["기초재고"]),
+                "inbound": int(r["입고"]),
+                "outbound": int(r["출고"]),
+                "adj": int(r["실사조정"]),
+                "stock": int(r["기말재고"]),
+                "value": int(r["재고금액"]),
+            }
+        )
+
+    payload_json = json.dumps(records, ensure_ascii=False).replace("</", "<\\/")
+    is_mobile_mode = "true" if view_mode == "📱 모바일 간편 보기" else "false"
+
+    html = f"""
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Pretendard", "Noto Sans KR", sans-serif; }}
+  body {{ margin: 0; padding: 2px; background: transparent; color: #0f172a; }}
+  .search-grid {{
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+  }}
+  @media (max-width: 680px) {{
+    .search-grid {{ grid-template-columns: repeat(2, 1fr); }}
+  }}
+  .field {{
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }}
+  .field label {{
+    font-size: 11px;
+    font-weight: 600;
+    color: #64748b;
+    padding-left: 2px;
+  }}
+  .field input {{
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-size: 13px;
+    background: #ffffff;
+    outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }}
+  .field input:focus {{
+    border-color: #2563eb;
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+  }}
+  .summary-bar {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+  }}
+  .stat-pill {{
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 8px 14px;
+    font-size: 12px;
+    color: #475569;
+  }}
+  .stat-pill strong {{
+    font-size: 15px;
+    color: #0f172a;
+    margin-left: 4px;
+  }}
+  .cards {{
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 10px;
+  }}
+  .card {{
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 13px 15px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  }}
+  .card-left {{ min-width: 0; flex: 1; }}
+  .title-row {{
+    font-size: 14px;
+    font-weight: 600;
+    color: #0f172a;
+    line-height: 1.35;
+    word-break: break-word;
+  }}
+  .title-en {{
+    font-size: 12px;
+    font-weight: 400;
+    color: #64748b;
+    margin-left: 4px;
+  }}
+  .meta-row {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 7px;
+    align-items: center;
+  }}
+  .badge-code {{
+    background: #f1f5f9;
+    color: #334155;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }}
+  .badge-loc {{
+    background: #eff6ff;
+    color: #1d4ed8;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 6px;
+  }}
+  .badge-model {{
+    color: #64748b;
+    font-size: 11px;
+  }}
+  .card-right {{
+    text-align: right;
+    flex-shrink: 0;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 8px 12px;
+    min-width: 78px;
+  }}
+  .stock-label {{
+    font-size: 10px;
+    color: #64748b;
+    font-weight: 600;
+  }}
+  .stock-num {{
+    font-size: 18px;
+    font-weight: 700;
+    color: #0f172a;
+    line-height: 1.2;
+  }}
+  .stock-unit {{
+    font-size: 11px;
+    font-weight: 500;
+    color: #64748b;
+    margin-left: 2px;
+  }}
+  .table-wrap {{
+    overflow-x: auto;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    background: #ffffff;
+  }}
+  table {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }}
+  th {{
+    background: #f8fafc;
+    color: #334155;
+    font-weight: 600;
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid #e2e8f0;
+  }}
+  td {{
+    padding: 8px 10px;
+    border-bottom: 1px solid #f1f5f9;
+    color: #0f172a;
+  }}
+  tr:hover td {{ background: #f8fafc; }}
+  .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  .empty {{
+    text-align: center;
+    padding: 32px 12px;
+    color: #64748b;
+    font-size: 13px;
+    background: #f8fafc;
+    border-radius: 10px;
+    border: 1px dashed #cbd5e1;
+  }}
+</style>
+</head>
+<body>
+  <div class="search-grid">
+    <div class="field"><label>부품코드</label><input id="f_code" type="text" placeholder="코드 일부 입력 (Enter 불필요)" /></div>
+    <div class="field"><label>품목명(한글)</label><input id="f_ko" type="text" placeholder="한글명 일부 입력" /></div>
+    <div class="field"><label>품목명(영문)</label><input id="f_en" type="text" placeholder="영문명 일부 입력" /></div>
+    <div class="field"><label>적용모델</label><input id="f_model" type="text" placeholder="예: Run Artis" /></div>
+    <div class="field"><label>위치</label><input id="f_loc" type="text" placeholder="예: B-20" /></div>
+    <div class="field"><label>구역</label><input id="f_zone" type="text" placeholder="예: B" /></div>
+  </div>
+
+  <div class="summary-bar">
+    <div class="stat-pill">조회 품목 <strong id="cnt_items">0</strong>건</div>
+    <div class="stat-pill">총 현재고 <strong id="cnt_qty">0</strong>개</div>
+    <div class="stat-pill">재고금액 <strong id="cnt_val">0</strong>원</div>
+  </div>
+
+  <div id="result_area"></div>
+
+<script>
+const DATA = {payload_json};
+const IS_MOBILE = {is_mobile_mode};
+
+function esc(s) {{
+  return String(s || "").replace(/[&<>"']/g, m => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m]));
+}}
+
+function render() {{
+  const qCode = document.getElementById("f_code").value.trim().toLowerCase();
+  const qKo = document.getElementById("f_ko").value.trim().toLowerCase();
+  const qEn = document.getElementById("f_en").value.trim().toLowerCase();
+  const qModel = document.getElementById("f_model").value.trim().toLowerCase();
+  const qLoc = document.getElementById("f_loc").value.trim().toLowerCase();
+  const qZone = document.getElementById("f_zone").value.trim().toLowerCase();
+
+  const filtered = DATA.filter(r => {{
+    if (qCode && !r.code.toLowerCase().includes(qCode)) return false;
+    if (qKo && !r.ko.toLowerCase().includes(qKo)) return false;
+    if (qEn && !r.en.toLowerCase().includes(qEn)) return false;
+    if (qModel && !r.model.toLowerCase().includes(qModel)) return false;
+    if (qLoc && !r.loc.toLowerCase().includes(qLoc)) return false;
+    if (qZone && !r.zone.toLowerCase().includes(qZone)) return false;
+    return true;
+  }});
+
+  let totalQty = 0, totalVal = 0;
+  for (const r of filtered) {{
+    totalQty += r.stock;
+    totalVal += r.value;
+  }}
+  document.getElementById("cnt_items").textContent = filtered.length.toLocaleString();
+  document.getElementById("cnt_qty").textContent = totalQty.toLocaleString();
+  document.getElementById("cnt_val").textContent = totalVal.toLocaleString();
+
+  const area = document.getElementById("result_area");
+  if (filtered.length === 0) {{
+    area.innerHTML = '<div class="empty">조건에 맞는 부품이 없습니다.</div>';
+    return;
+  }}
+
+  if (IS_MOBILE) {{
+    area.innerHTML = '<div class="cards">' + filtered.map(r => {{
+      const mainTitle = r.ko || r.en || r.code;
+      const subEn = (r.ko && r.en) ? `<span class="title-en">(${{esc(r.en)}})</span>` : "";
+      const locTxt = (r.loc || "-") + " / " + (r.zone || "-");
+      const modelTxt = r.model ? `<span class="badge-model">모델: ${{esc(r.model)}}</span>` : "";
+      return `
+        <div class="card">
+          <div class="card-left">
+            <div class="title-row">${{esc(mainTitle)}}${{subEn}}</div>
+            <div class="meta-row">
+              <span class="badge-code">${{esc(r.code)}}</span>
+              <span class="badge-loc">📍 ${{esc(locTxt)}}</span>
+              ${{modelTxt}}
+            </div>
+          </div>
+          <div class="card-right">
+            <div class="stock-label">현재고</div>
+            <div class="stock-num">${{r.stock.toLocaleString()}}<span class="stock-unit">${{esc(r.unit)}}</span></div>
+          </div>
+        </div>`;
+    }}).join("") + '</div>';
+  }} else {{
+    const rowsHtml = filtered.map(r => `
+      <tr>
+        <td>${{esc(r.code)}}</td>
+        <td>${{esc(r.ko)}}</td>
+        <td>${{esc(r.en)}}</td>
+        <td>${{esc(r.model)}}</td>
+        <td>${{esc(r.loc)}}</td>
+        <td>${{esc(r.zone)}}</td>
+        <td>${{esc(r.unit)}}</td>
+        <td class="num">${{r.price.toLocaleString()}}</td>
+        <td class="num">${{r.begin.toLocaleString()}}</td>
+        <td class="num">${{r.inbound.toLocaleString()}}</td>
+        <td class="num">${{r.outbound.toLocaleString()}}</td>
+        <td class="num"><strong>${{r.stock.toLocaleString()}}</strong></td>
+        <td class="num">${{r.value.toLocaleString()}}</td>
+      </tr>`).join("");
+    area.innerHTML = `
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>부품코드</th><th>품목명(한글)</th><th>품목명(영문)</th><th>적용모델</th>
+              <th>위치</th><th>구역</th><th>단위</th><th class="num">단가</th>
+              <th class="num">기초</th><th class="num">입고</th><th class="num">출고</th>
+              <th class="num">현재고</th><th class="num">재고금액</th>
+            </tr>
+          </thead>
+          <tbody>${{rowsHtml}}</tbody>
+        </table>
+      </div>`;
+  }}
+}}
+
+["f_code","f_ko","f_en","f_model","f_loc","f_zone"].forEach(id => {{
+  document.getElementById(id).addEventListener("input", render);
+}});
+render();
+</script>
+</body>
+</html>
+"""
+    components.html(html, height=620, scrolling=True)
+
+
 def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFrame) -> None:
     is_in = tx_type == "입고"
     date_label = "입고일자" if is_in else "출고일자"
@@ -883,18 +1222,26 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
         st.warning("먼저 [📦 부품 리스트 관리] 탭에서 부품을 등록해 주세요.")
         return
 
-    # 1) 상단 전표 정보 (일자, 고객명, 납품처, 담당자, 비고)
+    # 1) 상단 전표 정보 (입고: 일자/담당자/비고, 출고: 일자/고객명/납품처/담당자/비고)
     st.subheader(f"1. {tx_type} 기본 정보")
-    h1, h2, h3, h4, h5 = st.columns([1.1, 1.3, 1.3, 1.0, 1.5])
-    tx_date = h1.date_input(date_label, value=date.today(), format="YYYY-MM-DD", key=f"{tx_type}_date")
-    customer = h2.text_input("고객명", placeholder="예: (주)신세계", key=f"{tx_type}_cust")
-    destination = h3.text_input("납품처", placeholder="예: 강남점 / 김건희", key=f"{tx_type}_dest")
-    worker = h4.text_input("담당자", placeholder="예: 홍길동", key=f"{tx_type}_worker")
-    memo = h5.text_input("비고", placeholder="예: 회수 / 긴급건", key=f"{tx_type}_memo")
+    if is_in:
+        h1, h2, h3 = st.columns([1.2, 1.2, 2.0])
+        tx_date = h1.date_input(date_label, value=date.today(), format="YYYY-MM-DD", key=f"{tx_type}_date")
+        worker = h2.text_input("담당자", placeholder="예: 홍길동", key=f"{tx_type}_worker")
+        memo = h3.text_input("비고", placeholder="예: 본사 정기 입고 / 긴급 발주", key=f"{tx_type}_memo")
+        customer = ""
+        destination = ""
+    else:
+        h1, h2, h3, h4, h5 = st.columns([1.1, 1.3, 1.3, 1.0, 1.5])
+        tx_date = h1.date_input(date_label, value=date.today(), format="YYYY-MM-DD", key=f"{tx_type}_date")
+        customer = h2.text_input("고객명", placeholder="예: (주)신세계", key=f"{tx_type}_cust")
+        destination = h3.text_input("납품처", placeholder="예: 강남점 / 김건희", key=f"{tx_type}_dest")
+        worker = h4.text_input("담당자", placeholder="예: 홍길동", key=f"{tx_type}_worker")
+        memo = h5.text_input("비고", placeholder="예: 회수 / 긴급건", key=f"{tx_type}_memo")
 
     st.divider()
 
-    # 2) 하단 품목 선택 및 수량 입력 (일부 글자만 쳐도 스크롤로 쫙 뜨는 selectbox + 위치/구역 선택)
+    # 2) 하단 품목 선택 및 수량 입력 (처음에는 빈칸 index=None)
     st.subheader(f"2. {tx_type} 품목 입력")
 
     stock_map = (
@@ -916,34 +1263,45 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
     selected_code_label = p1.selectbox(
         "품목코드 / 품목명 검색 (클릭 후 일부 글자 입력)",
         list(code_labels.keys()),
+        index=None,
+        placeholder="여기를 클릭해 부품코드나 품명을 입력하세요",
         key=f"{tx_type}_code_sel",
     )
-    sel_code = code_labels[selected_code_label]
-    matched_rows = df_parts[df_parts["part_code"] == sel_code]
 
-    # 품목명 자동 표시 & 위치/구역 선택
-    loc_options = {}
-    for _, r in matched_rows.iterrows():
-        cur_stk = int(stock_map.get(r["item_key"], 0))
-        loc_lbl = f"{r['location'] or '-'} / {r['zone'] or '-'} (현재고: {cur_stk:,} {r['unit']})"
-        loc_options[loc_lbl] = r
+    sel_row = None
+    if selected_code_label is not None:
+        sel_code = code_labels[selected_code_label]
+        matched_rows = df_parts[df_parts["part_code"] == sel_code]
+        loc_options = {}
+        for _, r in matched_rows.iterrows():
+            cur_stk = int(stock_map.get(r["item_key"], 0))
+            loc_lbl = f"{r['location'] or '-'} / {r['zone'] or '-'} (현재고: {cur_stk:,} {r['unit']})"
+            loc_options[loc_lbl] = r
+        selected_loc_label = p2.selectbox(
+            "위치 / 구역 선택",
+            list(loc_options.keys()),
+            key=f"{tx_type}_loc_sel",
+        )
+        sel_row = loc_options[selected_loc_label]
+    else:
+        p2.selectbox(
+            "위치 / 구역 선택",
+            ["품목을 먼저 선택하세요"],
+            disabled=True,
+            key=f"{tx_type}_loc_disabled",
+        )
 
-    selected_loc_label = p2.selectbox(
-        "위치 / 구역 선택",
-        list(loc_options.keys()),
-        key=f"{tx_type}_loc_sel",
-    )
-    sel_row = loc_options[selected_loc_label]
     qty_val = p3.number_input(qty_label, min_value=1, value=1, step=1, key=f"{tx_type}_qty")
 
-    ko_disp = sel_row["part_name_ko"] or "-"
-    en_disp = sel_row["part_name_en"] or "-"
-    st.caption(f"선택된 품목명: **한글:** {ko_disp}  |  **영문:** {en_disp}  |  **모델:** {sel_row['model_name'] or '-'}")
+    if sel_row is not None:
+        ko_disp = sel_row["part_name_ko"] or "-"
+        en_disp = sel_row["part_name_en"] or "-"
+        st.caption(f"선택된 품목명: **한글:** {ko_disp}  |  **영문:** {en_disp}  |  **모델:** {sel_row['model_name'] or '-'}")
 
     with p4:
         st.write("")
         st.write("")
-        if st.button("➕ 품목 추가", key=f"{tx_type}_add_line"):
+        if st.button("➕ 품목 추가", disabled=(sel_row is None), key=f"{tx_type}_add_line"):
             st.session_state[cart_key].append(
                 {
                     "item_key": sel_row["item_key"],
@@ -982,7 +1340,7 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
         if b2.button("🗑️ 목록 비우기", key=f"{tx_type}_clear_cart"):
             st.session_state[cart_key] = []
             st.rerun()
-    else:
+    elif sel_row is not None:
         if st.button(f"💾 위 1건 바로 {tx_type} 저장", type="primary", key=f"{tx_type}_save_single"):
             full_memo = format_tx_memo(customer, destination, memo)
             add_transaction(
@@ -1032,23 +1390,22 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
     if df_hist.empty:
         st.info(f"등록된 {tx_type} 내역이 없습니다.")
     else:
+        hist_rename = {
+            "id": "ID",
+            "tx_date": date_label,
+            "tx_type": "구분",
+            "part_code": "부품코드",
+            "part_name_ko": "품목명(한글)",
+            "part_name_en": "품목명(영문)",
+            "location": "위치",
+            "zone": "구역",
+            "qty": qty_label,
+            "worker": "담당자",
+            "memo": "비고" if is_in else "고객·납품처·비고",
+            "created_at": "등록시각",
+        }
         st.dataframe(
-            df_hist.drop(columns=["item_key"], errors="ignore").rename(
-                columns={
-                    "id": "ID",
-                    "tx_date": date_label,
-                    "tx_type": "구분",
-                    "part_code": "부품코드",
-                    "part_name_ko": "품목명(한글)",
-                    "part_name_en": "품목명(영문)",
-                    "location": "위치",
-                    "zone": "구역",
-                    "qty": qty_label,
-                    "worker": "담당자",
-                    "memo": "고객·납품처·비고",
-                    "created_at": "등록시각",
-                }
-            ),
+            df_hist.drop(columns=["item_key"], errors="ignore").rename(columns=hist_rename),
             use_container_width=True,
             hide_index=True,
         )
@@ -1104,12 +1461,12 @@ def render_app() -> None:
     )
 
     # ------------------------------------------------------------------
-    # TAB 1: 실시간 현 재고
+    # TAB 1: 실시간 현 재고 (Enter 없이 즉시 필터링 + 깔끔한 카드/표 UI)
     # ------------------------------------------------------------------
     with tab1:
-        top_c1, top_c2 = st.columns([2.2, 1.2])
+        top_c1, top_c2, top_c3 = st.columns([2.0, 1.2, 1.3])
         with top_c1:
-            quick_options = ["전체 보기"]
+            quick_options = []
             quick_map: dict[str, str] = {}
             if not df_parts.empty:
                 for _, r in df_parts.iterrows():
@@ -1118,8 +1475,10 @@ def render_app() -> None:
                     quick_map[lbl] = r["item_key"]
 
             selected_quick = st.selectbox(
-                "🔎 빠른 부품 선택 (클릭 후 일부 글자만 치면 목록이 쫙 나타납니다)",
+                "🔎 빠른 부품 선택 (빈칸 클릭 후 일부 글자 입력)",
                 quick_options,
+                index=None,
+                placeholder="클릭해서 품번/품명으로 바로 찾기",
                 key="quick_stock_select",
             )
         with top_c2:
@@ -1128,77 +1487,24 @@ def render_app() -> None:
                 ["📱 모바일 간편 보기", "📊 전체 현황표"],
                 horizontal=True,
             )
-
-        # 세부 항목별 분리 검색 칸
-        s1, s2, s3 = st.columns(3)
-        f_code = s1.text_input("부품코드 검색", placeholder="일부 코드 입력")
-        f_ko = s2.text_input("품목명(한글) 검색", placeholder="일부 한글명 입력")
-        f_en = s3.text_input("품목명(영문) 검색", placeholder="일부 영문명 입력")
-
-        s4, s5, s6 = st.columns(3)
-        f_model = s4.text_input("적용모델 검색", placeholder="예: Run Artis")
-        f_loc = s5.text_input("위치 검색", placeholder="예: B-20")
-        f_zone = s6.text_input("구역 검색", placeholder="예: B")
-
-        group_by_code = st.checkbox("같은 품번 전체 위치 합산해서 보기", value=False)
+        with top_c3:
+            st.write("")
+            group_by_code = st.checkbox("같은 품번 전체 위치 합산 보기", value=False)
 
         df_ledger = aggregate_ledger_by_part_code(df_ledger_now) if group_by_code else df_ledger_now
         df_month_tx = fetch_transactions(year_month=today_ym)
 
         view_df = df_ledger.copy()
-        if selected_quick != "전체 보기" and not group_by_code:
+        if selected_quick is not None and not group_by_code:
             view_df = view_df[view_df["item_key"] == quick_map[selected_quick]]
-        elif selected_quick != "전체 보기" and group_by_code:
+        elif selected_quick is not None and group_by_code:
             sel_code_only = selected_quick.split(" | ")[0].strip()
             view_df = view_df[view_df["부품코드"] == sel_code_only]
 
-        if f_code.strip():
-            view_df = view_df[view_df["부품코드"].str.lower().str.contains(f_code.strip().lower(), na=False)]
-        if f_ko.strip():
-            view_df = view_df[view_df["품목명(한글)"].str.lower().str.contains(f_ko.strip().lower(), na=False)]
-        if f_en.strip():
-            view_df = view_df[view_df["품목명(영문)"].str.lower().str.contains(f_en.strip().lower(), na=False)]
-        if f_model.strip():
-            view_df = view_df[view_df["적용모델"].str.lower().str.contains(f_model.strip().lower(), na=False)]
-        if f_loc.strip():
-            view_df = view_df[view_df["위치"].str.lower().str.contains(f_loc.strip().lower(), na=False)]
-        if f_zone.strip():
-            view_df = view_df[view_df["구역"].str.lower().str.contains(f_zone.strip().lower(), na=False)]
-
-        k1, k2, k3 = st.columns(3)
-        k1.metric("조회된 품목", f"{len(view_df):,} 건")
-        k2.metric("총 현재고 수량", f"{int(view_df['기말재고'].sum()):,} 개" if not view_df.empty else "0 개")
-        k3.metric("총 재고금액", f"{int(view_df['재고금액'].sum()):,} 원" if not view_df.empty else "0 원")
-
         if view_df.empty:
-            st.info("표시할 부품 데이터가 없습니다.")
+            st.info("표시할 부품 데이터가 없습니다. [📦 부품 리스트 관리] 탭에서 부품을 등록해 주세요.")
         else:
-            if view_mode == "📱 모바일 간편 보기":
-                for _, r in view_df.iterrows():
-                    title_ko = r["품목명(한글)"] or r["품목명(영문)"]
-                    title_en = f" · {r['품목명(영문)']}" if r["품목명(한글)"] and r["품목명(영문)"] else ""
-                    with st.container(border=True):
-                        c_top1, c_top2 = st.columns([2.6, 1.4])
-                        c_top1.markdown(f"**{title_ko}**{title_en} (`{r['부품코드']}`)")
-                        c_top2.markdown(f"### 현재고: {int(r['기말재고']):,} {r['단위']}")
-                        st.markdown(f"📍 **위치:** `{r['위치'] or '-'}` &nbsp;|&nbsp; **구역:** `{r['구역'] or '-'}` &nbsp;|&nbsp; **모델:** {r['적용모델'] or '-'}")
-            else:
-                table_df = view_df.drop(columns=["item_key", "안전재고", "재고상태"], errors="ignore")
-                st.dataframe(
-                    table_df.style.format(
-                        {
-                            "단가": "{:,.0f}",
-                            "기초재고": "{:,.0f}",
-                            "입고": "{:,.0f}",
-                            "출고": "{:,.0f}",
-                            "실사조정": "{:,.0f}",
-                            "기말재고": "{:,.0f}",
-                            "재고금액": "{:,.0f}",
-                        }
-                    ),
-                    use_container_width=True,
-                    hide_index=True,
-                )
+            render_live_stock_viewer(view_df, view_mode)
 
             excel_bytes = export_monthly_excel(today_ym, df_ledger_now, df_month_tx, df_parts)
             st.download_button(
