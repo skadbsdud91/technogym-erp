@@ -750,12 +750,16 @@ def format_tx_memo(customer: str, destination: str, note: str) -> str:
 
 
 def process_bulk_tx_excel(
-    up_df: pd.DataFrame, tx_type: str, parts_df: pd.DataFrame
+    up_df: pd.DataFrame,
+    tx_type: str,
+    parts_df: pd.DataFrame,
+    stock_map: Optional[dict[str, int]] = None,
 ) -> tuple[int, list[str]]:
     date_col = "입고일자" if "입고일자" in up_df.columns else ("출고일자" if "출고일자" in up_df.columns else "일자")
     qty_col = "입고수량" if "입고수량" in up_df.columns else ("출고수량" if "출고수량" in up_df.columns else "수량")
 
     key_set = set(parts_df["item_key"].tolist()) if not parts_df.empty else set()
+    live_stock = dict(stock_map) if stock_map is not None else {}
     saved = 0
     errors: list[str] = []
 
@@ -785,6 +789,15 @@ def process_bulk_tx_excel(
         if qty_val <= 0:
             errors.append(f"{row_no}행: 수량이 1 이상이어야 합니다.")
             continue
+
+        if tx_type == "출고" and stock_map is not None:
+            cur_stk = int(live_stock.get(ikey, 0))
+            if qty_val > cur_stk:
+                errors.append(
+                    f"{row_no}행: '{code} ({loc or '-'}/{zn or '-'})' 현재고({cur_stk:,}) 부족으로 출고 불가 (요청: {qty_val:,})"
+                )
+                continue
+            live_stock[ikey] = cur_stk - qty_val
 
         customer = str(r.get("고객명", "")).strip() if tx_type != "입고" else ""
         dest = str(r.get("납품처", "")).strip() if tx_type != "입고" else ""
@@ -876,7 +889,7 @@ def process_bulk_excel_rows(up_df: pd.DataFrame, existing_keys: set[str], init_d
 
 
 def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
-    """Enter 없이 한 글자만 입력해도 실시간으로 카드·표가 필터링되는 컴포넌트"""
+    """Enter 없이 한 글자만 입력해도 실시간으로 카드·표가 필터링되며, 지우면 즉시 전체가 복원됩니다."""
     records = []
     for _, r in df_ledger.iterrows():
         records.append(
@@ -909,6 +922,27 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
 <style>
   * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Pretendard", "Noto Sans KR", sans-serif; }}
   body {{ margin: 0; padding: 2px; background: transparent; color: #0f172a; }}
+  .search-header {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+  }}
+  .search-hint {{
+    font-size: 12px;
+    color: #64748b;
+  }}
+  .btn-reset {{
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #334155;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+  }}
+  .btn-reset:hover {{ background: #f1f5f9; }}
   .search-grid {{
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -946,32 +980,32 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
   .summary-bar {{
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
+    gap: 8px;
     margin-bottom: 12px;
   }}
   .stat-pill {{
     background: #f8fafc;
     border: 1px solid #e2e8f0;
     border-radius: 10px;
-    padding: 8px 14px;
+    padding: 7px 13px;
     font-size: 12px;
     color: #475569;
   }}
   .stat-pill strong {{
-    font-size: 15px;
+    font-size: 14px;
     color: #0f172a;
     margin-left: 4px;
   }}
   .cards {{
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
     gap: 10px;
   }}
   .card {{
     background: #ffffff;
     border: 1px solid #e2e8f0;
     border-radius: 12px;
-    padding: 13px 15px;
+    padding: 12px 14px;
     display: flex;
     justify-content: space-between;
     align-items: center;
@@ -1026,8 +1060,8 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
     background: #f8fafc;
     border: 1px solid #e2e8f0;
     border-radius: 10px;
-    padding: 8px 12px;
-    min-width: 78px;
+    padding: 7px 12px;
+    min-width: 74px;
   }}
   .stock-label {{
     font-size: 10px;
@@ -1035,10 +1069,10 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
     font-weight: 600;
   }}
   .stock-num {{
-    font-size: 18px;
+    font-size: 17px;
     font-weight: 700;
     color: #0f172a;
-    line-height: 1.2;
+    line-height: 1.25;
   }}
   .stock-unit {{
     font-size: 11px;
@@ -1085,8 +1119,12 @@ def render_live_stock_viewer(df_ledger: pd.DataFrame, view_mode: str) -> None:
 </style>
 </head>
 <body>
+  <div class="search-header">
+    <span class="search-hint">글자를 입력하면 Enter 없이 즉시 조회되고, 지우면 전체 목록이 돌아옵니다.</span>
+    <button class="btn-reset" type="button" onclick="resetAll()">전체 보기 (검색 초기화)</button>
+  </div>
   <div class="search-grid">
-    <div class="field"><label>부품코드</label><input id="f_code" type="text" placeholder="코드 일부 입력 (Enter 불필요)" /></div>
+    <div class="field"><label>부품코드</label><input id="f_code" type="text" placeholder="코드 일부 입력" /></div>
     <div class="field"><label>품목명(한글)</label><input id="f_ko" type="text" placeholder="한글명 일부 입력" /></div>
     <div class="field"><label>품목명(영문)</label><input id="f_en" type="text" placeholder="영문명 일부 입력" /></div>
     <div class="field"><label>적용모델</label><input id="f_model" type="text" placeholder="예: Run Artis" /></div>
@@ -1108,6 +1146,13 @@ const IS_MOBILE = {is_mobile_mode};
 
 function esc(s) {{
   return String(s || "").replace(/[&<>"']/g, m => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m]));
+}}
+
+function resetAll() {{
+  ["f_code","f_ko","f_en","f_model","f_loc","f_zone"].forEach(id => {{
+    document.getElementById(id).value = "";
+  }});
+  render();
 }}
 
 function render() {{
@@ -1207,7 +1252,7 @@ render();
 </body>
 </html>
 """
-    components.html(html, height=620, scrolling=True)
+    components.html(html, height=640, scrolling=True)
 
 
 def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFrame) -> None:
@@ -1215,14 +1260,20 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
     date_label = "입고일자" if is_in else "출고일자"
     qty_label = "입고수량" if is_in else "출고수량"
     cart_key = f"tx_cart_{tx_type}"
+    active_code_key = f"{tx_type}_active_code"
+    code_sel_key = f"{tx_type}_code_sel"
+    name_sel_key = f"{tx_type}_name_sel"
+
     if cart_key not in st.session_state:
         st.session_state[cart_key] = []
+    if active_code_key not in st.session_state:
+        st.session_state[active_code_key] = None
 
     if df_parts.empty:
         st.warning("먼저 [📦 부품 리스트 관리] 탭에서 부품을 등록해 주세요.")
         return
 
-    # 1) 상단 전표 정보 (입고: 일자/담당자/비고, 출고: 일자/고객명/납품처/담당자/비고)
+    # 1) 상단 전표 정보
     st.subheader(f"1. {tx_type} 기본 정보")
     if is_in:
         h1, h2, h3 = st.columns([1.2, 1.2, 2.0])
@@ -1241,7 +1292,7 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
 
     st.divider()
 
-    # 2) 하단 품목 선택 및 수량 입력 (처음에는 빈칸 index=None)
+    # 2) 하단 품목 선택 (품목코드 / 품목명 분리 검색 + 처음에는 빈칸)
     st.subheader(f"2. {tx_type} 품목 입력")
 
     stock_map = (
@@ -1251,71 +1302,112 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
     )
 
     unique_codes = df_parts["part_code"].unique().tolist()
-    code_labels = {}
+    name_to_code: dict[str, str] = {}
+    name_options: list[str] = []
     for code in unique_codes:
         sub = df_parts[df_parts["part_code"] == code].iloc[0]
         ko = sub["part_name_ko"] or ""
         en = sub["part_name_en"] or ""
         name_txt = f"{ko} / {en}".strip(" /")
-        code_labels[f"{code} | {name_txt}"] = code
+        lbl = f"{name_txt} ({code})"
+        name_options.append(lbl)
+        name_to_code[lbl] = code
 
-    p1, p2, p3, p4 = st.columns([2.2, 1.6, 1.0, 0.9])
-    selected_code_label = p1.selectbox(
-        "품목코드 / 품목명 검색 (클릭 후 일부 글자 입력)",
-        list(code_labels.keys()),
+    def _on_code_change() -> None:
+        val = st.session_state.get(code_sel_key)
+        if val is not None:
+            st.session_state[active_code_key] = val
+            st.session_state[name_sel_key] = None
+        elif st.session_state.get(name_sel_key) is None:
+            st.session_state[active_code_key] = None
+
+    def _on_name_change() -> None:
+        val = st.session_state.get(name_sel_key)
+        if val is not None:
+            st.session_state[active_code_key] = name_to_code[val]
+            st.session_state[code_sel_key] = None
+        elif st.session_state.get(code_sel_key) is None:
+            st.session_state[active_code_key] = None
+
+    p1, p2, p3, p4, p5 = st.columns([1.4, 1.6, 1.5, 0.9, 0.8])
+    p1.selectbox(
+        "품목코드 검색",
+        unique_codes,
         index=None,
-        placeholder="여기를 클릭해 부품코드나 품명을 입력하세요",
-        key=f"{tx_type}_code_sel",
+        placeholder="품목코드 일부 입력",
+        key=code_sel_key,
+        on_change=_on_code_change,
+    )
+    p2.selectbox(
+        "품목명 검색 (한글/영문)",
+        name_options,
+        index=None,
+        placeholder="품목명 일부 입력",
+        key=name_sel_key,
+        on_change=_on_name_change,
     )
 
+    sel_code = st.session_state.get(active_code_key)
     sel_row = None
-    if selected_code_label is not None:
-        sel_code = code_labels[selected_code_label]
+    if sel_code and sel_code in set(unique_codes):
         matched_rows = df_parts[df_parts["part_code"] == sel_code]
         loc_options = {}
         for _, r in matched_rows.iterrows():
             cur_stk = int(stock_map.get(r["item_key"], 0))
             loc_lbl = f"{r['location'] or '-'} / {r['zone'] or '-'} (현재고: {cur_stk:,} {r['unit']})"
             loc_options[loc_lbl] = r
-        selected_loc_label = p2.selectbox(
+        selected_loc_label = p3.selectbox(
             "위치 / 구역 선택",
             list(loc_options.keys()),
             key=f"{tx_type}_loc_sel",
         )
         sel_row = loc_options[selected_loc_label]
     else:
-        p2.selectbox(
+        p3.selectbox(
             "위치 / 구역 선택",
             ["품목을 먼저 선택하세요"],
             disabled=True,
             key=f"{tx_type}_loc_disabled",
         )
 
-    qty_val = p3.number_input(qty_label, min_value=1, value=1, step=1, key=f"{tx_type}_qty")
+    qty_val = p4.number_input(qty_label, min_value=1, value=1, step=1, key=f"{tx_type}_qty")
 
     if sel_row is not None:
         ko_disp = sel_row["part_name_ko"] or "-"
         en_disp = sel_row["part_name_en"] or "-"
-        st.caption(f"선택된 품목명: **한글:** {ko_disp}  |  **영문:** {en_disp}  |  **모델:** {sel_row['model_name'] or '-'}")
+        cur_stk_disp = int(stock_map.get(sel_row["item_key"], 0))
+        st.caption(
+            f"선택된 품목: **`{sel_row['part_code']}`** | **한글:** {ko_disp} | **영문:** {en_disp} | **모델:** {sel_row['model_name'] or '-'} | **현재고:** {cur_stk_disp:,} {sel_row['unit']}"
+        )
 
-    with p4:
+    cart = st.session_state[cart_key]
+
+    with p5:
         st.write("")
         st.write("")
-        if st.button("➕ 품목 추가", disabled=(sel_row is None), key=f"{tx_type}_add_line"):
-            st.session_state[cart_key].append(
-                {
-                    "item_key": sel_row["item_key"],
-                    "품번": sel_row["part_code"],
-                    "품목명(한글)": sel_row["part_name_ko"],
-                    "품목명(영문)": sel_row["part_name_en"],
-                    "위치": sel_row["location"],
-                    "구역": sel_row["zone"],
-                    qty_label: int(qty_val),
-                }
+        if st.button("➕ 추가", disabled=(sel_row is None), key=f"{tx_type}_add_line"):
+            cur_stk = int(stock_map.get(sel_row["item_key"], 0))
+            in_cart_qty = sum(
+                int(item[qty_label]) for item in cart if item["item_key"] == sel_row["item_key"]
             )
+            if not is_in and (in_cart_qty + int(qty_val) > cur_stk):
+                st.error(
+                    f"출고 불가: 현재고({cur_stk:,} {sel_row['unit']})보다 출고수량(목록 포함 {in_cart_qty + int(qty_val):,})이 많아 마이너스 재고가 됩니다."
+                )
+            else:
+                cart.append(
+                    {
+                        "item_key": sel_row["item_key"],
+                        "품번": sel_row["part_code"],
+                        "품목명(한글)": sel_row["part_name_ko"],
+                        "품목명(영문)": sel_row["part_name_en"],
+                        "위치": sel_row["location"],
+                        "구역": sel_row["zone"],
+                        qty_label: int(qty_val),
+                    }
+                )
 
     # 3) 담긴 품목 리스트 미리보기 & 저장
-    cart = st.session_state[cart_key]
     if cart:
         st.markdown(f"**📋 {tx_type} 예정 내역 ({len(cart)}건)**")
         cart_df = pd.DataFrame(cart).drop(columns=["item_key"], errors="ignore")
@@ -1323,37 +1415,57 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
 
         b1, b2, _ = st.columns([1.2, 1.0, 3])
         if b1.button(f"💾 {tx_type} 내역 일괄 저장", type="primary", key=f"{tx_type}_save_cart"):
-            full_memo = format_tx_memo(customer, destination, memo)
-            for item in cart:
-                add_transaction(
-                    tx_date=tx_date.strftime("%Y-%m-%d"),
-                    tx_type=tx_type,
-                    item_key=item["item_key"],
-                    part_code=item["품번"],
-                    qty=int(item[qty_label]),
-                    worker=worker,
-                    memo=full_memo,
-                )
-            st.session_state[cart_key] = []
-            st.success(f"{tx_type} {len(cart)}건이 저장되었습니다!")
-            st.rerun()
+            # 출고 전 최종 재고 재확인 (마이너스 재고 원천 차단)
+            shortage_msgs = []
+            if not is_in:
+                needed_by_key: dict[str, int] = {}
+                for item in cart:
+                    needed_by_key[item["item_key"]] = needed_by_key.get(item["item_key"], 0) + int(item[qty_label])
+                for ikey, need_q in needed_by_key.items():
+                    cur_stk = int(stock_map.get(ikey, 0))
+                    if need_q > cur_stk:
+                        shortage_msgs.append(f"'{ikey}' 현재고({cur_stk:,}) < 요청({need_q:,})")
+
+            if shortage_msgs:
+                st.error("출고 불가 (마이너스 재고 발생): " + ", ".join(shortage_msgs))
+            else:
+                full_memo = format_tx_memo(customer, destination, memo)
+                for item in cart:
+                    add_transaction(
+                        tx_date=tx_date.strftime("%Y-%m-%d"),
+                        tx_type=tx_type,
+                        item_key=item["item_key"],
+                        part_code=item["품번"],
+                        qty=int(item[qty_label]),
+                        worker=worker,
+                        memo=full_memo,
+                    )
+                st.session_state[cart_key] = []
+                st.success(f"{tx_type} {len(cart)}건이 저장되었습니다!")
+                st.rerun()
         if b2.button("🗑️ 목록 비우기", key=f"{tx_type}_clear_cart"):
             st.session_state[cart_key] = []
             st.rerun()
     elif sel_row is not None:
         if st.button(f"💾 위 1건 바로 {tx_type} 저장", type="primary", key=f"{tx_type}_save_single"):
-            full_memo = format_tx_memo(customer, destination, memo)
-            add_transaction(
-                tx_date=tx_date.strftime("%Y-%m-%d"),
-                tx_type=tx_type,
-                item_key=sel_row["item_key"],
-                part_code=sel_row["part_code"],
-                qty=int(qty_val),
-                worker=worker,
-                memo=full_memo,
-            )
-            st.success(f"{tx_type} 내역이 저장되었습니다!")
-            st.rerun()
+            cur_stk = int(stock_map.get(sel_row["item_key"], 0))
+            if not is_in and int(qty_val) > cur_stk:
+                st.error(
+                    f"출고 불가: 현재고({cur_stk:,} {sel_row['unit']})보다 출고수량({int(qty_val):,})이 많아 마이너스 재고가 됩니다."
+                )
+            else:
+                full_memo = format_tx_memo(customer, destination, memo)
+                add_transaction(
+                    tx_date=tx_date.strftime("%Y-%m-%d"),
+                    tx_type=tx_type,
+                    item_key=sel_row["item_key"],
+                    part_code=sel_row["part_code"],
+                    qty=int(qty_val),
+                    worker=worker,
+                    memo=full_memo,
+                )
+                st.success(f"{tx_type} 내역이 저장되었습니다!")
+                st.rerun()
 
     st.divider()
 
@@ -1374,7 +1486,7 @@ def render_tx_tab(tx_type: str, df_parts: pd.DataFrame, df_ledger_now: pd.DataFr
                     st.error("엑셀에 '부품코드' 열이 반드시 포함되어야 합니다.")
                 else:
                     if st.button(f"{tx_type} 엑셀 일괄 반영", key=f"{tx_type}_upload_btn"):
-                        saved_cnt, errs = process_bulk_tx_excel(up_df, tx_type, df_parts)
+                        saved_cnt, errs = process_bulk_tx_excel(up_df, tx_type, df_parts, stock_map)
                         if saved_cnt > 0:
                             st.success(f"{tx_type} {saved_cnt}건이 반영되었습니다.")
                         for e in errs:
@@ -1461,50 +1573,27 @@ def render_app() -> None:
     )
 
     # ------------------------------------------------------------------
-    # TAB 1: 실시간 현 재고 (Enter 없이 즉시 필터링 + 깔끔한 카드/표 UI)
+    # TAB 1: 실시간 현 재고 (Enter 없이 즉시 검색 + 지우면 전체 자동 복원)
     # ------------------------------------------------------------------
     with tab1:
-        top_c1, top_c2, top_c3 = st.columns([2.0, 1.2, 1.3])
+        top_c1, top_c2 = st.columns([1.4, 2.0])
         with top_c1:
-            quick_options = []
-            quick_map: dict[str, str] = {}
-            if not df_parts.empty:
-                for _, r in df_parts.iterrows():
-                    lbl = f"{r['part_code']} | {r['part_name_ko'] or '-'} / {r['part_name_en'] or '-'} ({r['location'] or '-'} / {r['zone'] or '-'})"
-                    quick_options.append(lbl)
-                    quick_map[lbl] = r["item_key"]
-
-            selected_quick = st.selectbox(
-                "🔎 빠른 부품 선택 (빈칸 클릭 후 일부 글자 입력)",
-                quick_options,
-                index=None,
-                placeholder="클릭해서 품번/품명으로 바로 찾기",
-                key="quick_stock_select",
-            )
-        with top_c2:
             view_mode = st.radio(
                 "화면 보기",
                 ["📱 모바일 간편 보기", "📊 전체 현황표"],
                 horizontal=True,
             )
-        with top_c3:
+        with top_c2:
             st.write("")
             group_by_code = st.checkbox("같은 품번 전체 위치 합산 보기", value=False)
 
         df_ledger = aggregate_ledger_by_part_code(df_ledger_now) if group_by_code else df_ledger_now
         df_month_tx = fetch_transactions(year_month=today_ym)
 
-        view_df = df_ledger.copy()
-        if selected_quick is not None and not group_by_code:
-            view_df = view_df[view_df["item_key"] == quick_map[selected_quick]]
-        elif selected_quick is not None and group_by_code:
-            sel_code_only = selected_quick.split(" | ")[0].strip()
-            view_df = view_df[view_df["부품코드"] == sel_code_only]
-
-        if view_df.empty:
+        if df_ledger.empty:
             st.info("표시할 부품 데이터가 없습니다. [📦 부품 리스트 관리] 탭에서 부품을 등록해 주세요.")
         else:
-            render_live_stock_viewer(view_df, view_mode)
+            render_live_stock_viewer(df_ledger, view_mode)
 
             excel_bytes = export_monthly_excel(today_ym, df_ledger_now, df_month_tx, df_parts)
             st.download_button(
