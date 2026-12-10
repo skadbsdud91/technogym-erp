@@ -1,0 +1,946 @@
+from __future__ import annotations
+
+import calendar
+import io
+import sqlite3
+from datetime import date, datetime
+from pathlib import Path
+from typing import Optional
+
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+import pandas as pd
+import requests
+import streamlit as st
+
+DB_PATH = Path(__file__).parent / "technogym_parts.db"
+TX_TYPES = ["입고", "출고", "기초재고", "실사조정"]
+
+PART_COLS = [
+    "part_code",
+    "part_name",
+    "model_name",
+    "location",
+    "zone",
+    "unit",
+    "unit_price",
+    "safety_stock",
+    "note",
+    "created_at",
+]
+TX_COLS = [
+    "id",
+    "tx_date",
+    "tx_type",
+    "part_code",
+    "qty",
+    "worker",
+    "memo",
+    "created_at",
+]
+
+
+def get_api_config() -> tuple[str, str]:
+    try:
+        url = str(st.secrets.get("gsheet_api_url", "")).strip()
+        token = str(st.secrets.get("gsheet_token", "")).strip()
+        return url, token
+    except Exception:
+        return "", ""
+
+
+def use_gsheet_api() -> bool:
+    url, _ = get_api_config()
+    return bool(url)
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _fetch_remote_all() -> dict:
+    url, token = get_api_config()
+    params = {"token": token} if token else {}
+    resp = requests.get(url, params=params, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(data.get("error", "Google Sheets API 오류"))
+    return data
+
+
+def _post_remote(action: str, payload: dict) -> dict:
+    url, token = get_api_config()
+    resp = requests.post(
+        url,
+        json={"token": token, "action": action, "data": payload},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    st.cache_data.clear()
+    return data
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def init_db() -> None:
+    if use_gsheet_api():
+        return
+
+    with get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS parts (
+                part_code TEXT PRIMARY KEY,
+                part_name TEXT NOT NULL,
+                model_name TEXT DEFAULT '',
+                location TEXT DEFAULT '',
+                zone TEXT DEFAULT '',
+                unit TEXT DEFAULT 'EA',
+                unit_price INTEGER DEFAULT 0,
+                safety_stock INTEGER DEFAULT 0,
+                note TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tx_date TEXT NOT NULL,
+                tx_type TEXT NOT NULL CHECK(tx_type IN ('기초재고', '입고', '출고', '실사조정')),
+                part_code TEXT NOT NULL,
+                qty INTEGER NOT NULL,
+                worker TEXT DEFAULT '',
+                memo TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (part_code) REFERENCES parts(part_code)
+                    ON UPDATE CASCADE
+                    ON DELETE RESTRICT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(tx_date);
+            CREATE INDEX IF NOT EXISTS idx_tx_part ON transactions(part_code);
+            """
+        )
+        existing_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(parts)").fetchall()
+        }
+        if "location" not in existing_cols:
+            conn.execute("ALTER TABLE parts ADD COLUMN location TEXT DEFAULT ''")
+        if "zone" not in existing_cols:
+            conn.execute("ALTER TABLE parts ADD COLUMN zone TEXT DEFAULT ''")
+
+
+def fetch_parts() -> pd.DataFrame:
+    if use_gsheet_api():
+        records = _fetch_remote_all().get("parts", [])
+        if not records:
+            return pd.DataFrame(columns=PART_COLS)
+        df = pd.DataFrame(records)
+        for col in PART_COLS:
+            if col not in df.columns:
+                df[col] = ""
+        df = df[PART_COLS].copy()
+        df["part_code"] = df["part_code"].astype(str).str.strip()
+        df["part_name"] = df["part_name"].astype(str).str.strip()
+        df["model_name"] = df["model_name"].astype(str)
+        df["location"] = df["location"].astype(str)
+        df["zone"] = df["zone"].astype(str)
+        df["unit"] = df["unit"].astype(str).replace("", "EA")
+        df["unit_price"] = pd.to_numeric(df["unit_price"], errors="coerce").fillna(0).astype(int)
+        df["safety_stock"] = pd.to_numeric(df["safety_stock"], errors="coerce").fillna(0).astype(int)
+        df["note"] = df["note"].astype(str)
+        return df[df["part_code"] != ""].sort_values("part_code").reset_index(drop=True)
+
+    with get_conn() as conn:
+        return pd.read_sql_query(
+            """
+            SELECT part_code, part_name, model_name, location, zone, unit, unit_price, safety_stock, note, created_at
+            FROM parts
+            ORDER BY part_code ASC
+            """,
+            conn,
+        )
+
+
+def upsert_part(
+    part_code: str,
+    part_name: str,
+    model_name: str,
+    location: str,
+    zone: str,
+    unit: str,
+    unit_price: int,
+    safety_stock: int,
+    note: str,
+) -> None:
+    code = part_code.strip()
+    if use_gsheet_api():
+        res = _post_remote(
+            "upsert_part",
+            {
+                "part_code": code,
+                "part_name": part_name.strip(),
+                "model_name": model_name.strip(),
+                "location": location.strip(),
+                "zone": zone.strip(),
+                "unit": unit.strip() or "EA",
+                "unit_price": int(unit_price),
+                "safety_stock": int(safety_stock),
+                "note": note.strip(),
+            },
+        )
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error", "부품 저장 실패"))
+        return
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO parts (part_code, part_name, model_name, location, zone, unit, unit_price, safety_stock, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(part_code) DO UPDATE SET
+                part_name = excluded.part_name,
+                model_name = excluded.model_name,
+                location = excluded.location,
+                zone = excluded.zone,
+                unit = excluded.unit,
+                unit_price = excluded.unit_price,
+                safety_stock = excluded.safety_stock,
+                note = excluded.note
+            """,
+            (
+                code,
+                part_name.strip(),
+                model_name.strip(),
+                location.strip(),
+                zone.strip(),
+                unit.strip() or "EA",
+                int(unit_price),
+                int(safety_stock),
+                note.strip(),
+            ),
+        )
+
+
+def delete_part(part_code: str) -> tuple[bool, str]:
+    if use_gsheet_api():
+        res = _post_remote("delete_part", {"part_code": part_code})
+        if res.get("ok"):
+            return True, "부품이 삭제되었습니다."
+        return False, res.get("error", "삭제 실패")
+
+    with get_conn() as conn:
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM transactions WHERE part_code = ?", (part_code,)
+        ).fetchone()[0]
+        if cnt > 0:
+            return False, f"입출고 이력이 {cnt}건 있어 삭제할 수 없습니다."
+        conn.execute("DELETE FROM parts WHERE part_code = ?", (part_code,))
+        return True, "부품이 삭제되었습니다."
+
+
+def add_transaction(
+    tx_date: str,
+    tx_type: str,
+    part_code: str,
+    qty: int,
+    worker: str,
+    memo: str,
+) -> None:
+    if use_gsheet_api():
+        res = _post_remote(
+            "add_tx",
+            {
+                "tx_date": tx_date,
+                "tx_type": tx_type,
+                "part_code": part_code.strip(),
+                "qty": int(qty),
+                "worker": worker.strip(),
+                "memo": memo.strip(),
+            },
+        )
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error", "입출고 저장 실패"))
+        return
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO transactions (tx_date, tx_type, part_code, qty, worker, memo)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (tx_date, tx_type, part_code, int(qty), worker.strip(), memo.strip()),
+        )
+
+
+def delete_transaction(tx_id: int) -> None:
+    if use_gsheet_api():
+        res = _post_remote("delete_tx", {"id": int(tx_id)})
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error", "삭제 실패"))
+        return
+
+    with get_conn() as conn:
+        conn.execute("DELETE FROM transactions WHERE id = ?", (int(tx_id),))
+
+
+def fetch_transactions(
+    year_month: Optional[str] = None, part_code: Optional[str] = None
+) -> pd.DataFrame:
+    if use_gsheet_api():
+        records = _fetch_remote_all().get("transactions", [])
+        if not records:
+            return pd.DataFrame(
+                columns=["id", "tx_date", "tx_type", "part_code", "part_name", "qty", "worker", "memo", "created_at"]
+            )
+        tx_df = pd.DataFrame(records)
+        for col in TX_COLS:
+            if col not in tx_df.columns:
+                tx_df[col] = ""
+        tx_df["id"] = pd.to_numeric(tx_df["id"], errors="coerce").fillna(0).astype(int)
+        tx_df["qty"] = pd.to_numeric(tx_df["qty"], errors="coerce").fillna(0).astype(int)
+        tx_df["tx_date"] = tx_df["tx_date"].astype(str)
+        tx_df["tx_type"] = tx_df["tx_type"].astype(str)
+        tx_df["part_code"] = tx_df["part_code"].astype(str).str.strip()
+        tx_df["worker"] = tx_df["worker"].astype(str)
+        tx_df["memo"] = tx_df["memo"].astype(str)
+
+        parts_df = fetch_parts()
+        p_map = parts_df[["part_code", "part_name"]] if not parts_df.empty else pd.DataFrame(columns=["part_code", "part_name"])
+        merged = tx_df.merge(p_map, on="part_code", how="left")
+        merged["part_name"] = merged["part_name"].fillna("")
+        if year_month:
+            start_date, end_date = month_bounds(year_month)
+            merged = merged[(merged["tx_date"] >= start_date) & (merged["tx_date"] <= end_date)]
+        if part_code:
+            merged = merged[merged["part_code"] == part_code]
+        merged = merged.sort_values(["tx_date", "id"], ascending=[False, False]).reset_index(drop=True)
+        return merged[["id", "tx_date", "tx_type", "part_code", "part_name", "qty", "worker", "memo", "created_at"]]
+
+    query = """
+        SELECT
+            t.id,
+            t.tx_date,
+            t.tx_type,
+            t.part_code,
+            p.part_name,
+            t.qty,
+            t.worker,
+            t.memo,
+            t.created_at
+        FROM transactions t
+        JOIN parts p ON t.part_code = p.part_code
+        WHERE 1=1
+    """
+    params: list[str] = []
+    if year_month:
+        start_date, end_date = month_bounds(year_month)
+        query += " AND t.tx_date >= ? AND t.tx_date <= ?"
+        params.extend([start_date, end_date])
+    if part_code:
+        query += " AND t.part_code = ?"
+        params.append(part_code)
+    query += " ORDER BY t.tx_date DESC, t.id DESC"
+
+    with get_conn() as conn:
+        return pd.read_sql_query(query, conn, params=params)
+
+
+def month_bounds(year_month: str) -> tuple[str, str]:
+    year, month = map(int, year_month.split("-"))
+    last_day = calendar.monthrange(year, month)[1]
+    return f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last_day:02d}"
+
+
+def get_monthly_ledger(year_month: str) -> pd.DataFrame:
+    start_date, end_date = month_bounds(year_month)
+    parts_df = fetch_parts()
+    if parts_df.empty:
+        return pd.DataFrame(
+            columns=[
+                "부품코드",
+                "부품명",
+                "적용모델",
+                "위치",
+                "구역",
+                "단위",
+                "단가",
+                "안전재고",
+                "기초재고",
+                "입고",
+                "출고",
+                "실사조정",
+                "기말재고",
+                "재고금액",
+                "재고상태",
+            ]
+        )
+
+    tx_df = fetch_transactions()
+    rows = []
+    for _, p in parts_df.iterrows():
+        code = p["part_code"]
+        ptx = tx_df[tx_df["part_code"] == code] if not tx_df.empty else pd.DataFrame()
+        if ptx.empty:
+            begin_q = in_q = out_q = adj_q = 0
+        else:
+            prior = ptx[ptx["tx_date"] < start_date]
+            prior_delta = 0
+            if not prior.empty:
+                for _, t in prior.iterrows():
+                    q = int(t["qty"])
+                    if t["tx_type"] in ("기초재고", "입고", "실사조정"):
+                        prior_delta += q
+                    elif t["tx_type"] == "출고":
+                        prior_delta -= q
+
+            curr = ptx[(ptx["tx_date"] >= start_date) & (ptx["tx_date"] <= end_date)]
+            month_init = int(curr[curr["tx_type"] == "기초재고"]["qty"].sum()) if not curr.empty else 0
+            begin_q = prior_delta + month_init
+            in_q = int(curr[curr["tx_type"] == "입고"]["qty"].sum()) if not curr.empty else 0
+            out_q = int(curr[curr["tx_type"] == "출고"]["qty"].sum()) if not curr.empty else 0
+            adj_q = int(curr[curr["tx_type"] == "실사조정"]["qty"].sum()) if not curr.empty else 0
+
+        end_q = begin_q + in_q - out_q + adj_q
+        price = int(p["unit_price"])
+        safety = int(p["safety_stock"])
+        rows.append(
+            {
+                "부품코드": code,
+                "부품명": p["part_name"],
+                "적용모델": p["model_name"],
+                "위치": p["location"],
+                "구역": p["zone"],
+                "단위": p["unit"],
+                "단가": price,
+                "안전재고": safety,
+                "기초재고": begin_q,
+                "입고": in_q,
+                "출고": out_q,
+                "실사조정": adj_q,
+                "기말재고": end_q,
+                "재고금액": end_q * price,
+                "재고상태": "부족" if end_q < safety else "정상",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def export_monthly_excel(
+    year_month: str, df_ledger: pd.DataFrame, df_tx: pd.DataFrame, df_parts: pd.DataFrame
+) -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = f"{year_month}_재고수불부"
+
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    header_font = Font(bold=True, color="FFFFFF", size=11)
+    title_font = Font(bold=True, size=14, color="1F4E78")
+    alert_fill = PatternFill("solid", fgColor="FCE4D6")
+    alert_font = Font(bold=True, color="C00000")
+    thin_border = Border(
+        left=Side(style="thin", color="D9D9D9"),
+        right=Side(style="thin", color="D9D9D9"),
+        top=Side(style="thin", color="D9D9D9"),
+        bottom=Side(style="thin", color="D9D9D9"),
+    )
+
+    ws["A1"] = f"테크노짐 부품 월별 재고 수불부 ({year_month})"
+    ws["A1"].font = title_font
+    ws["A2"] = f"출력일시: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    ws["A2"].font = Font(size=9, color="595959")
+
+    headers = list(df_ledger.columns)
+    col_letter_map = {name: get_column_letter(idx + 1) for idx, name in enumerate(headers)}
+    header_row = 4
+    for col_idx, col_name in enumerate(headers, start=1):
+        cell = ws.cell(row=header_row, column=col_idx, value=col_name)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = thin_border
+
+    numeric_cols = {"단가", "안전재고", "기초재고", "입고", "출고", "실사조정", "기말재고", "재고금액"}
+    c_begin = col_letter_map["기초재고"]
+    c_in = col_letter_map["입고"]
+    c_out = col_letter_map["출고"]
+    c_adj = col_letter_map["실사조정"]
+    c_end = col_letter_map["기말재고"]
+    c_price = col_letter_map["단가"]
+
+    for row_offset, (_, row) in enumerate(df_ledger.iterrows(), start=1):
+        r_idx = header_row + row_offset
+        for c_idx, col_name in enumerate(headers, start=1):
+            if col_name == "기말재고":
+                val = f"={c_begin}{r_idx}+{c_in}{r_idx}-{c_out}{r_idx}+{c_adj}{r_idx}"
+            elif col_name == "재고금액":
+                val = f"={c_end}{r_idx}*{c_price}{r_idx}"
+            else:
+                val = row[col_name]
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.border = thin_border
+            if col_name in numeric_cols:
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif col_name in {"단위", "재고상태"}:
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+            if col_name == "재고상태" and row[col_name] == "부족":
+                cell.fill = alert_fill
+                cell.font = alert_font
+
+    if not df_ledger.empty:
+        total_row = header_row + len(df_ledger) + 1
+        ws.cell(row=total_row, column=1, value="합계").font = Font(bold=True)
+        for c_idx, col_name in enumerate(headers, start=1):
+            cell = ws.cell(row=total_row, column=c_idx)
+            cell.border = thin_border
+            cell.fill = PatternFill("solid", fgColor="F2F2F2")
+            if col_name in {"기초재고", "입고", "출고", "실사조정", "기말재고", "재고금액"}:
+                col_letter = get_column_letter(c_idx)
+                cell.value = f"=SUM({col_letter}{header_row + 1}:{col_letter}{total_row - 1})"
+                cell.font = Font(bold=True)
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+
+    ws.freeze_panes = "A5"
+    for col_idx, col_name in enumerate(headers, start=1):
+        max_len = max(
+            [len(str(col_name))]
+            + [len(str(v)) for v in df_ledger[col_name].tolist()]
+        )
+        ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 5, 11), 32)
+
+    ws_tx = wb.create_sheet("당월_입출고내역")
+    tx_headers = ["ID", "일자", "구분", "부품코드", "부품명", "수량", "담당자", "비고", "등록시각"]
+    for c_idx, h in enumerate(tx_headers, start=1):
+        cell = ws_tx.cell(row=1, column=c_idx, value=h)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center")
+
+    if not df_tx.empty:
+        for r_idx, (_, row) in enumerate(df_tx.iterrows(), start=2):
+            vals = [
+                row["id"],
+                row["tx_date"],
+                row["tx_type"],
+                row["part_code"],
+                row["part_name"],
+                row["qty"],
+                row["worker"],
+                row["memo"],
+                row["created_at"],
+            ]
+            for c_idx, v in enumerate(vals, start=1):
+                c = ws_tx.cell(row=r_idx, column=c_idx, value=v)
+                if c_idx == 6:
+                    c.number_format = "#,##0"
+                    c.alignment = Alignment(horizontal="right")
+
+    for c_idx, _ in enumerate(tx_headers, start=1):
+        ws_tx.column_dimensions[get_column_letter(c_idx)].width = 16 if c_idx != 5 else 26
+
+    ws_parts = wb.create_sheet("부품_마스터")
+    part_headers = ["부품코드", "부품명", "적용모델", "위치", "구역", "단위", "단가", "안전재고", "비고"]
+    for c_idx, h in enumerate(part_headers, start=1):
+        cell = ws_parts.cell(row=1, column=c_idx, value=h)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center")
+
+    if not df_parts.empty:
+        for r_idx, (_, row) in enumerate(df_parts.iterrows(), start=2):
+            vals = [
+                row["part_code"],
+                row["part_name"],
+                row["model_name"],
+                row["location"],
+                row["zone"],
+                row["unit"],
+                row["unit_price"],
+                row["safety_stock"],
+                row["note"],
+            ]
+            for c_idx, v in enumerate(vals, start=1):
+                c = ws_parts.cell(row=r_idx, column=c_idx, value=v)
+                if c_idx in {7, 8}:
+                    c.number_format = "#,##0"
+                    c.alignment = Alignment(horizontal="right")
+
+    for c_idx in range(1, len(part_headers) + 1):
+        ws_parts.column_dimensions[get_column_letter(c_idx)].width = 18
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def create_part_template_excel() -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "부품등록_양식"
+    headers = ["부품코드", "부품명", "적용모델", "위치", "구역", "단위", "단가", "안전재고", "기초재고", "비고"]
+    ws.append(headers)
+    ws.append(["TG-BELT-001", "러닝벨트", "Run Artis", "본사창고", "A-01", "EA", 350000, 3, 5, "예시 데이터(삭제 후 사용)"])
+    ws.append(["TG-MOT-002", "구동모터", "Excite Run 1000", "본사창고", "B-03", "EA", 820000, 2, 2, "예시 데이터(삭제 후 사용)"])
+    for c_idx in range(1, len(headers) + 1):
+        ws.cell(row=1, column=c_idx).font = Font(bold=True)
+        ws.column_dimensions[get_column_letter(c_idx)].width = 18
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def check_password() -> bool:
+    try:
+        required_pw = st.secrets.get("app_password", "")
+    except Exception:
+        required_pw = ""
+    if not required_pw:
+        return True
+    if st.session_state.get("authenticated"):
+        return True
+    st.title("🔒 테크노짐 부품 관리 ERP")
+    pw_input = st.text_input("팀 접속 비밀번호를 입력하세요", type="password")
+    if st.button("접속하기", type="primary"):
+        if pw_input == required_pw:
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("비밀번호가 올바르지 않습니다.")
+    return False
+
+
+def render_app() -> None:
+    st.set_page_config(
+        page_title="테크노짐 부품 관리 ERP",
+        page_icon="🛠️",
+        layout="wide",
+    )
+    if not check_password():
+        st.stop()
+
+    init_db()
+
+    storage_badge = "☁️ Google Sheets 실시간 연동 (24시간 접속)" if use_gsheet_api() else "💻 로컬 DB 모드"
+    st.title("🛠️ 테크노짐 부품 관리 ERP")
+    st.caption(f"{storage_badge} · 월별 기초/입고/출고/기말재고 자동 이월")
+
+    df_parts = fetch_parts()
+
+    tab1, tab2, tab3, tab4 = st.tabs(
+        ["📱 현 재고 · 월별 현황", "🔄 입출고 입력", "📦 부품 리스트 관리", "⚙️ 설정 · 백업"]
+    )
+
+    with tab1:
+        col_m, col_s, col_v = st.columns([1.1, 1.8, 1.3])
+        with col_m:
+            today = date.today()
+            selected_date = st.date_input(
+                "조회 연월", value=today, format="YYYY-MM-DD", key="ledger_date"
+            )
+            year_month = selected_date.strftime("%Y-%m")
+        with col_s:
+            keyword = st.text_input("부품 검색 (코드/품명/모델/위치/구역)", placeholder="예: BELT 또는 A-01")
+        with col_v:
+            view_mode = st.radio(
+                "화면 보기",
+                ["📱 모바일 간편 보기", "📊 전체 수불부"],
+                horizontal=True,
+            )
+
+        only_shortage = st.checkbox("안전재고 미달 품목만 보기", value=False)
+
+        df_ledger = get_monthly_ledger(year_month)
+        df_month_tx = fetch_transactions(year_month=year_month)
+
+        view_df = df_ledger.copy()
+        if keyword.strip():
+            kw = keyword.strip().lower()
+            mask = (
+                view_df["부품코드"].str.lower().str.contains(kw, na=False)
+                | view_df["부품명"].str.lower().str.contains(kw, na=False)
+                | view_df["적용모델"].str.lower().str.contains(kw, na=False)
+                | view_df["위치"].str.lower().str.contains(kw, na=False)
+                | view_df["구역"].str.lower().str.contains(kw, na=False)
+            )
+            view_df = view_df[mask]
+        if only_shortage:
+            view_df = view_df[view_df["재고상태"] == "부족"]
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("등록 부품", f"{len(df_ledger):,} 종")
+        k2.metric(
+            f"{year_month} 재고금액",
+            f"{int(df_ledger['재고금액'].sum()):,} 원" if not df_ledger.empty else "0 원",
+        )
+        shortage_cnt = int((df_ledger["재고상태"] == "부족").sum()) if not df_ledger.empty else 0
+        k3.metric("안전재고 미달", f"{shortage_cnt:,} 종")
+        k4.metric("당월 입출고", f"{len(df_month_tx):,} 건")
+
+        if view_df.empty:
+            st.info("표시할 부품 데이터가 없습니다. [부품 리스트 관리] 탭에서 부품을 먼저 등록해 주세요.")
+        else:
+            if view_mode == "📱 모바일 간편 보기":
+                for _, r in view_df.iterrows():
+                    status_icon = "🔴 부족" if r["재고상태"] == "부족" else "🟢 정상"
+                    with st.container(border=True):
+                        c_top1, c_top2 = st.columns([3, 1.2])
+                        c_top1.markdown(f"**{r['부품명']}** (`{r['부품코드']}`)")
+                        c_top2.markdown(f"**현재고: {int(r['기말재고']):,} {r['단위']}** · {status_icon}")
+                        st.caption(
+                            f"📍 {r['위치'] or '-'} / {r['구역'] or '-'}  |  모델: {r['적용모델'] or '-'}  |  안전재고: {int(r['안전재고']):,}  |  입고 +{int(r['입고']):,} / 출고 -{int(r['출고']):,}"
+                        )
+            else:
+                def highlight_shortage(row: pd.Series) -> list[str]:
+                    if row["재고상태"] == "부족":
+                        return ["background-color: #fde8e8" if col == "재고상태" else "" for col in row.index]
+                    return [""] * len(row.index)
+
+                st.dataframe(
+                    view_df.style.apply(highlight_shortage, axis=1).format(
+                        {
+                            "단가": "{:,.0f}",
+                            "안전재고": "{:,.0f}",
+                            "기초재고": "{:,.0f}",
+                            "입고": "{:,.0f}",
+                            "출고": "{:,.0f}",
+                            "실사조정": "{:,.0f}",
+                            "기말재고": "{:,.0f}",
+                            "재고금액": "{:,.0f}",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            excel_bytes = export_monthly_excel(year_month, df_ledger, df_month_tx, df_parts)
+            st.download_button(
+                label=f"📥 {year_month} 월별 재고 수불부 엑셀(.xlsx) 다운로드",
+                data=excel_bytes,
+                file_name=f"technogym_inventory_{year_month}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+
+    with tab2:
+        if df_parts.empty:
+            st.warning("먼저 [부품 리스트 관리] 탭에서 부품을 등록해 주세요.")
+        else:
+            part_options = {
+                f"{r['part_code']} | {r['part_name']} ({r['location'] or '-'} / {r['zone'] or '-'})": r["part_code"]
+                for _, r in df_parts.iterrows()
+            }
+            with st.form("tx_form", clear_on_submit=True):
+                c1, c2, c3 = st.columns(3)
+                tx_date = c1.date_input("일자", value=date.today(), format="YYYY-MM-DD")
+                tx_type = c2.selectbox("구분", TX_TYPES, help="첫 달 기초 수량은 '기초재고'로 입력하세요.")
+                selected_label = c3.selectbox("부품 선택", list(part_options.keys()))
+
+                c4, c5, c6 = st.columns(3)
+                qty = c4.number_input("수량 (실사조정은 음수 가능)", value=1, step=1)
+                worker = c5.text_input("담당자", placeholder="예: 홍길동")
+                memo = c6.text_input("사유 / 비고", placeholder="예: 본사 발주 입고, 강남센터 출고")
+
+                submitted = st.form_submit_button("💾 내역 등록", type="primary")
+                if submitted:
+                    if tx_type != "실사조정" and qty <= 0:
+                        st.error("입고/출고/기초재고 수량은 1 이상이어야 합니다.")
+                    elif tx_type == "실사조정" and qty == 0:
+                        st.error("실사조정 수량은 0이 될 수 없습니다.")
+                    else:
+                        add_transaction(
+                            tx_date=tx_date.strftime("%Y-%m-%d"),
+                            tx_type=tx_type,
+                            part_code=part_options[selected_label],
+                            qty=int(qty),
+                            worker=worker,
+                            memo=memo,
+                        )
+                        st.success("입출고 내역이 저장되었습니다.")
+                        st.rerun()
+
+            st.subheader("최근 입출고 이력")
+            df_all_tx = fetch_transactions()
+            if df_all_tx.empty:
+                st.info("등록된 입출고 내역이 없습니다.")
+            else:
+                st.dataframe(df_all_tx, use_container_width=True, hide_index=True)
+                with st.expander("오입력 내역 삭제"):
+                    del_id = st.number_input("삭제할 내역 ID", min_value=1, step=1)
+                    if st.button("선택한 ID 삭제"):
+                        delete_transaction(int(del_id))
+                        st.success(f"ID {int(del_id)} 내역을 삭제했습니다.")
+                        st.rerun()
+
+    with tab3:
+        col_left, col_right = st.columns([1.2, 1])
+
+        with col_left:
+            st.subheader("부품 신규 등록 / 정보 수정")
+            with st.form("part_form", clear_on_submit=False):
+                p_code = st.text_input("부품코드 *", placeholder="예: TG-BELT-001")
+                p_name = st.text_input("부품명 *", placeholder="예: 러닝벨트")
+                c_a, c_b = st.columns(2)
+                p_model = c_a.text_input("적용 장비/모델", placeholder="예: Run Artis")
+                p_unit = c_b.text_input("단위", value="EA")
+                c_loc, c_zone = st.columns(2)
+                p_location = c_loc.text_input("위치", placeholder="예: 본사창고")
+                p_zone = c_zone.text_input("구역", placeholder="예: A-01")
+                c_c, c_d = st.columns(2)
+                p_price = c_c.number_input("단가 (원)", min_value=0, step=1000, value=0)
+                p_safety = c_d.number_input("안전재고", min_value=0, step=1, value=0)
+                p_init = st.number_input(
+                    "초기 기초재고 (신규 등록 시 바로 반영, 선택)",
+                    min_value=0,
+                    step=1,
+                    value=0,
+                )
+                p_init_date = st.date_input("초기재고 기준일", value=date.today().replace(day=1))
+                p_note = st.text_input("비고", placeholder="메모")
+
+                if st.form_submit_button("💾 부품 저장", type="primary"):
+                    if not p_code.strip() or not p_name.strip():
+                        st.error("부품코드와 부품명은 필수입니다.")
+                    else:
+                        is_new = p_code.strip() not in set(df_parts["part_code"].tolist())
+                        upsert_part(
+                            p_code,
+                            p_name,
+                            p_model,
+                            p_location,
+                            p_zone,
+                            p_unit,
+                            int(p_price),
+                            int(p_safety),
+                            p_note,
+                        )
+                        if is_new and p_init > 0:
+                            add_transaction(
+                                tx_date=p_init_date.strftime("%Y-%m-%d"),
+                                tx_type="기초재고",
+                                part_code=p_code.strip(),
+                                qty=int(p_init),
+                                worker="시스템",
+                                memo="부품 등록 시 초기재고",
+                            )
+                        st.success(f"부품 '{p_code.strip()}' 저장 완료!")
+                        st.rerun()
+
+        with col_right:
+            st.subheader("엑셀 일괄 등록")
+            st.download_button(
+                label="📄 일괄 등록용 엑셀 양식 받기",
+                data=create_part_template_excel(),
+                file_name="technogym_parts_template.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+            uploaded = st.file_uploader("작성한 부품 엑셀(.xlsx) 업로드", type=["xlsx"])
+            if uploaded is not None:
+                try:
+                    up_df = pd.read_excel(uploaded).fillna("")
+                    required_cols = {"부품코드", "부품명"}
+                    if not required_cols.issubset(set(up_df.columns)):
+                        st.error("엑셀에 '부품코드', '부품명' 열이 반드시 포함되어야 합니다.")
+                    else:
+                        if st.button("업로드 데이터 일괄 반영"):
+                            existing_codes = set(df_parts["part_code"].tolist())
+                            count = 0
+                            today_first = date.today().replace(day=1).strftime("%Y-%m-%d")
+                            for _, r in up_df.iterrows():
+                                code = str(r["부품코드"]).strip()
+                                name = str(r["부품명"]).strip()
+                                if not code or not name:
+                                    continue
+                                is_new = code not in existing_codes
+                                upsert_part(
+                                    part_code=code,
+                                    part_name=name,
+                                    model_name=str(r.get("적용모델", "")),
+                                    location=str(r.get("위치", "")),
+                                    zone=str(r.get("구역", "")),
+                                    unit=str(r.get("단위", "EA")) or "EA",
+                                    unit_price=int(float(r.get("단가", 0) or 0)),
+                                    safety_stock=int(float(r.get("안전재고", 0) or 0)),
+                                    note=str(r.get("비고", "")),
+                                )
+                                init_q = int(float(r.get("기초재고", 0) or 0))
+                                if is_new and init_q > 0:
+                                    add_transaction(
+                                        tx_date=today_first,
+                                        tx_type="기초재고",
+                                        part_code=code,
+                                        qty=init_q,
+                                        worker="엑셀업로드",
+                                        memo="일괄 등록 초기재고",
+                                    )
+                                existing_codes.add(code)
+                                count += 1
+                            st.success(f"{count}건의 부품을 반영했습니다.")
+                            st.rerun()
+                except Exception as exc:
+                    st.error(f"엑셀 처리 중 오류: {exc}")
+
+        st.divider()
+        st.subheader("등록된 부품 리스트")
+        if df_parts.empty:
+            st.info("등록된 부품이 없습니다.")
+        else:
+            display_parts = df_parts.rename(
+                columns={
+                    "part_code": "부품코드",
+                    "part_name": "부품명",
+                    "model_name": "적용모델",
+                    "location": "위치",
+                    "zone": "구역",
+                    "unit": "단위",
+                    "unit_price": "단가",
+                    "safety_stock": "안전재고",
+                    "note": "비고",
+                    "created_at": "등록일시",
+                }
+            )
+            st.dataframe(display_parts, use_container_width=True, hide_index=True)
+            with st.expander("부품 삭제"):
+                del_code = st.selectbox("삭제할 부품코드", df_parts["part_code"].tolist())
+                if st.button("부품 삭제 실행"):
+                    ok, msg = delete_part(del_code)
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+    with tab4:
+        st.subheader("24시간 접속 · 데이터 새로고침")
+        st.markdown(
+            """
+            - **Google Sheets 실시간 연동**: 입력한 모든 데이터는 구글 시트(`parts`, `transactions`)에 즉시 저장됩니다.
+            - **모바일 사용 팁**: 스마트폰 브라우저에서 이 페이지를 연 뒤 **홈 화면에 추가**를 누르면 앱처럼 바로 열어 재고를 확인할 수 있습니다.
+            """
+        )
+        if st.button("🔄 데이터 즉시 새로고침"):
+            st.cache_data.clear()
+            st.rerun()
+
+        if not use_gsheet_api() and DB_PATH.exists():
+            st.subheader("로컬 DB 백업")
+            st.download_button(
+                label="💾 데이터베이스 백업 다운로드 (technogym_parts.db)",
+                data=DB_PATH.read_bytes(),
+                file_name=f"technogym_parts_backup_{date.today().strftime('%Y%m%d')}.db",
+                mime="application/octet-stream",
+            )
+
+
+if __name__ == "__main__":
+    render_app()
